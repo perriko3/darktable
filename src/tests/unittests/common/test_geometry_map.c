@@ -247,7 +247,7 @@ static void test_shade_point_light(void **state)
                                 .position = { 0.0f, 0.0f, -1.0f },
                                 .falloff = 0.5f };
   dt_geometry_shading_t *s =
-    dt_geometry_shade(map, wall_ray, &light, 1, 0.25f, 0.1f, 2.0f);
+    dt_geometry_shade(map, wall_ray, &light, NULL, 1, 0.25f, 0.1f, 2.0f);
   assert_non_null(s);
   // attenuation is 1 / 1.5 and the wall faces the light and the camera
   assert_true(fabsf(s->gain[4 * center] - 2.0f * (0.25f + 1.0f / 1.5f)) < 1e-4f);
@@ -265,19 +265,19 @@ static void test_shade_point_light(void **state)
 
   // from behind nothing arrives, unless the light wraps around
   light.position[2] = -3.0f;
-  s = dt_geometry_shade(map, wall_ray, &light, 1, 0.0f, 1.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, &light, NULL, 1, 0.0f, 1.0f, 1.0f);
   assert_non_null(s);
   assert_true(s->gain[4 * center] == 0.0f && s->specular[4 * center] == 0.0f);
   dt_geometry_shading_unref(s);
   light.position[0] = 2.0f;
   light.wrap = 1.0f;
-  s = dt_geometry_shade(map, wall_ray, &light, 1, 0.0f, 1.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, &light, NULL, 1, 0.0f, 1.0f, 1.0f);
   assert_non_null(s);
   assert_true(s->gain[4 * center] > 0.0f && s->specular[4 * center] == 0.0f);
   dt_geometry_shading_unref(s);
 
   // without a light and with all of the original, nothing changes
-  s = dt_geometry_shade(map, wall_ray, NULL, 0, 1.0f, 1.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, NULL, NULL, 0, 1.0f, 1.0f, 1.0f);
   assert_non_null(s);
   for(size_t k = 0; k < 4 * W * H; k++)
     if(k % 4 != 3) assert_true(s->gain[k] == 1.0f && s->specular[k] == 0.0f);
@@ -303,7 +303,8 @@ static void test_shade_light_types(void **state)
     { .type = DT_GEOMETRY_LIGHT_POINT, .color = { 0.5f, 0.5f, 0.5f },
       .position = { 0.3f, 0.2f, -1.0f }, .falloff = 1.0f, .wrap = 0.5f } };
 
-  dt_geometry_shading_t *s = dt_geometry_shade(map, wall_ray, lights, 1, 0.0f, 0.0f, 1.0f);
+  dt_geometry_shading_t *s =
+    dt_geometry_shade(map, wall_ray, lights, NULL, 1, 0.0f, 0.0f, 1.0f);
   assert_non_null(s);
   assert_true(fabsf(s->gain[4 * center] - 1.0f) < 1e-4f);
   assert_true(s->gain[4 * side] == 0.0f);
@@ -314,29 +315,30 @@ static void test_shade_light_types(void **state)
   lights[0].outer = 40.0f;
   lights[0].position[0] = -tanf(middle);
   lights[0].target[0] = -tanf(middle);
-  s = dt_geometry_shade(map, wall_ray, lights, 1, 0.0f, 0.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, lights, NULL, 1, 0.0f, 0.0f, 1.0f);
   assert_non_null(s);
   assert_true(fabsf(s->gain[4 * center] - 0.5f * cosf(middle)) < 1e-4f);
   dt_geometry_shading_unref(s);
 
   // directional light is the same all over the wall, without any falloff
-  s = dt_geometry_shade(map, wall_ray, lights + 1, 1, 0.0f, 0.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, lights + 1, NULL, 1, 0.0f, 0.0f, 1.0f);
   assert_non_null(s);
   assert_true(fabsf(s->gain[4 * center] - 0.8f) < 1e-4f);
   assert_true(fabsf(s->gain[4 * side] - 0.8f) < 1e-4f);
   dt_geometry_shading_unref(s);
 
-  s = dt_geometry_shade(map, wall_ray, lights + 2, 1, 0.5f, 1.0f, 1.0f);
+  s = dt_geometry_shade(map, wall_ray, lights + 2, NULL, 1, 0.5f, 1.0f, 1.0f);
   assert_non_null(s);
   assert_true(fabsf(s->gain[4 * side + 1] - 0.7f) < 1e-5f);
   assert_true(s->specular[4 * side] == 0.0f);
   dt_geometry_shading_unref(s);
 
   // lights add up
-  dt_geometry_shading_t *all = dt_geometry_shade(map, wall_ray, lights, 4, 0.0f, 0.5f, 1.0f);
+  dt_geometry_shading_t *all =
+    dt_geometry_shade(map, wall_ray, lights, NULL, 4, 0.0f, 0.5f, 1.0f);
   dt_geometry_shading_t *one[4];
   for(int i = 0; i < 4; i++)
-    one[i] = dt_geometry_shade(map, wall_ray, lights + i, 1, 0.0f, 0.5f, 1.0f);
+    one[i] = dt_geometry_shade(map, wall_ray, lights + i, NULL, 1, 0.0f, 0.5f, 1.0f);
   for(size_t k = 4 * W; k < 4 * W * H; k++)
   {
     float gain = 0.0f, specular = 0.0f;
@@ -353,6 +355,57 @@ static void test_shade_light_types(void **state)
   dt_geometry_map_unref(map);
 }
 
+static void test_visibility(void **state)
+{
+  // the box filter sizes its buffers by this
+  darktable.num_openmp_threads = 1;
+
+  // a card in front of the middle of the wall, 0.4 wide, and light from the
+  // right: its shadow falls on the wall from -0.6 to -0.2
+  dt_geometry_map_t *map = _make_wall();
+  for(int y = 1; y < H; y++)
+    for(int x = 0; x < W; x++)
+      if(fabsf(1.6f * ((float)x / W - 0.5f)) < 0.2f) map->depth[y * W + x] = 1.6f;
+
+  dt_geometry_light_t light = { .type = DT_GEOMETRY_LIGHT_DIRECTIONAL,
+                                .color = { 1.0f, 1.0f, 1.0f },
+                                .position = { 1.0f, 0.0f, 1.0f } };
+  const size_t row = (size_t)(H / 2) * W;
+  const size_t shadow = row + W * 3 / 10, left = row + W / 20, right = row + W * 17 / 20;
+
+  float *hard = dt_geometry_visibility(map, wall_ray, &light, 0.6f);
+  assert_non_null(hard);
+  assert_true(hard[shadow] < 0.01f);
+  assert_true(hard[left] > 0.999f && hard[right] > 0.999f);
+  assert_true(hard[row + W / 2] > 0.999f);
+
+  // the edge gets wider, and the sky does not leak into it
+  light.softness = 0.5f;
+  float *soft = dt_geometry_visibility(map, wall_ray, &light, 0.6f);
+  assert_non_null(soft);
+  int hard_edge = 0, soft_edge = 0;
+  for(size_t k = row; k < row + W; k++)
+  {
+    hard_edge += hard[k] > 0.05f && hard[k] < 0.95f;
+    soft_edge += soft[k] > 0.05f && soft[k] < 0.95f;
+  }
+  assert_true(soft_edge > hard_edge + 4);
+  assert_true(fabsf(soft[W + W * 17 / 20] - 1.0f) < 1e-4f);
+
+  // the shadow takes the light, but not what is in the photo
+  const float *const visibility = hard;
+  dt_geometry_shading_t *s =
+    dt_geometry_shade(map, wall_ray, &light, &visibility, 1, 0.25f, 0.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(fabsf(s->gain[4 * shadow] - 0.25f) < 0.01f);
+  assert_true(fabsf(s->gain[4 * right] - 0.25f - sqrtf(0.5f)) < 1e-4f);
+
+  dt_geometry_shading_unref(s);
+  dt_free_align(hard);
+  dt_free_align(soft);
+  dt_geometry_map_unref(map);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -363,6 +416,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_surface),
     cmocka_unit_test(test_shade_point_light),
     cmocka_unit_test(test_shade_light_types),
+    cmocka_unit_test(test_visibility),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

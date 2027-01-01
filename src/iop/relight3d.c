@@ -133,6 +133,7 @@ typedef struct dt_iop_relight3d_gui_data_t
   GtkWidget *controls;
   GtkWidget *place, *aim;
   GtkWidget *type, *color, *falloff, *inner, *outer, *wrap, *offset;
+  GtkWidget *shadows, *softness;
   GtkWidget *position[3];
 } dt_iop_relight3d_gui_data_t;
 
@@ -142,6 +143,12 @@ typedef struct dt_iop_relight3d_global_data_t
 } dt_iop_relight3d_global_data_t;
 
 // the decoded geometry and how it is lit, shared by all pipes of this instance
+typedef struct _shadow_t
+{
+  dt_hash_t hash;
+  float *visibility; // of dt_geometry_visibility(), NULL when unused
+} _shadow_t;
+
 typedef struct _cache_t
 {
   dt_pthread_mutex_t lock;
@@ -150,6 +157,9 @@ typedef struct _cache_t
   guint generation;       // of the sidecars when it failed
   dt_hash_t shading_hash;
   dt_geometry_shading_t *shading;
+  // the slowest part, kept per light so that a change to one of them, or to a
+  // color, does not cast the shadows of all of them again
+  _shadow_t shadows[RELIGHT3D_LIGHTS];
 } _cache_t;
 
 const char *name()
@@ -231,7 +241,8 @@ static dt_geometry_map_t *_get_map(dt_iop_module_t *self,
 // the lights that are on, in the color space of the pipe
 static int _get_lights(dt_iop_module_t *self,
                        const dt_dev_pixelpipe_iop_t *piece,
-                       dt_geometry_light_t lights[RELIGHT3D_LIGHTS])
+                       dt_geometry_light_t lights[RELIGHT3D_LIGHTS],
+                       gboolean shadows[RELIGHT3D_LIGHTS])
 {
   const dt_iop_relight3d_data_t *d = piece->data;
   const dt_iop_order_iccprofile_info_t *const profile =
@@ -267,18 +278,70 @@ static int _get_lights(dt_iop_module_t *self,
     light->inner = d->inner[i];
     light->outer = d->outer[i];
     light->wrap = d->wrap[i];
+    shadows[count - 1] = d->shadows[i] && light->type != DT_GEOMETRY_LIGHT_AMBIENT;
+    light->softness = d->softness[i];
   }
   return count;
 }
 
 // what the lights do to the photo, NULL when that is nothing. the caller owns
 // a reference
+// the visibility of each light with shadows, from the cache where nothing
+// that matters to it changed. call with the lock held
+static gboolean _cast_shadows(_cache_t *cache,
+                              const dt_geometry_map_t *map,
+                              const dt_iop_relight3d_data_t *d,
+                              const dt_geometry_light_t *lights,
+                              const gboolean *shadows,
+                              const int count,
+                              const dt_hash_t scene,
+                              const float *visibility[RELIGHT3D_LIGHTS])
+{
+  _shadow_t old[RELIGHT3D_LIGHTS];
+  memcpy(old, cache->shadows, sizeof(old));
+  memset(cache->shadows, 0, sizeof(cache->shadows));
+
+  // first take over what is still right, as the lights may have moved up
+  dt_hash_t hash[RELIGHT3D_LIGHTS];
+  for(int i = 0; i < count; i++)
+  {
+    if(!shadows[i]) continue;
+    const dt_geometry_light_t *light = &lights[i];
+    hash[i] = dt_hash(scene, &light->type, sizeof(light->type));
+    hash[i] = dt_hash(hash[i], light->position, sizeof(light->position));
+    hash[i] = dt_hash(hash[i], light->target, sizeof(light->target));
+    hash[i] = dt_hash(hash[i], &light->softness, sizeof(light->softness));
+    for(int n = 0; n < RELIGHT3D_LIGHTS && !cache->shadows[i].visibility; n++)
+      if(old[n].visibility && old[n].hash == hash[i])
+      {
+        cache->shadows[i] = old[n];
+        old[n].visibility = NULL;
+      }
+  }
+  for(int n = 0; n < RELIGHT3D_LIGHTS; n++) dt_free_align(old[n].visibility);
+
+  for(int i = 0; i < count; i++)
+  {
+    if(!shadows[i]) continue;
+    if(!cache->shadows[i].visibility)
+    {
+      cache->shadows[i].hash = hash[i];
+      cache->shadows[i].visibility =
+        dt_geometry_visibility(map, d->ray, &lights[i], d->thickness);
+      if(!cache->shadows[i].visibility) return FALSE;
+    }
+    visibility[i] = cache->shadows[i].visibility;
+  }
+  return TRUE;
+}
+
 static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
                                            const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_relight3d_data_t *d = piece->data;
   dt_geometry_light_t lights[RELIGHT3D_LIGHTS];
-  const int count = _get_lights(self, piece, lights);
+  gboolean shadows[RELIGHT3D_LIGHTS];
+  const int count = _get_lights(self, piece, lights, shadows);
   if(count == 0 && d->original == 1.0f && d->exposure == 0.0f) return NULL;
 
   const dt_imgid_t imgid = piece->pipe->image.id;
@@ -287,6 +350,8 @@ static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
 
   dt_hash_t hash = _map_hash(d, imgid);
   hash = dt_hash(hash, d->ray, sizeof(d->ray));
+  const dt_hash_t shadows_hash = dt_hash(hash, &d->thickness, sizeof(d->thickness));
+  hash = dt_hash(shadows_hash, shadows, count * sizeof(shadows[0]));
   hash = dt_hash(hash, &d->original, sizeof(d->original));
   hash = dt_hash(hash, &d->specular, sizeof(d->specular));
   hash = dt_hash(hash, &d->exposure, sizeof(d->exposure));
@@ -297,8 +362,11 @@ static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
   if(!cache->shading || cache->shading_hash != hash)
   {
     dt_geometry_shading_unref(cache->shading);
-    cache->shading = dt_geometry_shade(map, d->ray, lights, count, d->original,
-                                       d->specular, exp2f(d->exposure));
+    cache->shading = NULL;
+    const float *visibility[RELIGHT3D_LIGHTS] = { NULL };
+    if(_cast_shadows(cache, map, d, lights, shadows, count, shadows_hash, visibility))
+      cache->shading = dt_geometry_shade(map, d->ray, lights, visibility, count,
+                                         d->original, d->specular, exp2f(d->exposure));
     cache->shading_hash = hash;
   }
   dt_geometry_shading_t *shading = dt_geometry_shading_ref(cache->shading);
@@ -589,10 +657,12 @@ void tiling_callback(dt_iop_module_t *self,
                      dt_develop_tiling_t *tiling)
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
-  // the maps of dt_geometry_shading_t cover the whole photo, and the grid has
-  // up to two floats per pixel
+  // the maps of dt_geometry_shading_t cover the whole photo, with up to a float
+  // per light for its shadows and two more while they are cast. the grid has up to two
+  // floats per pixel
   const dt_iop_relight3d_data_t *d = piece->data;
-  tiling->overhead += sizeof(float) * 8 * d->entry_width * (d->entry_height / 3);
+  tiling->overhead += sizeof(float) * (8 + RELIGHT3D_LIGHTS + 2) * d->entry_width
+                      * (d->entry_height / 3);
   tiling->factor += 0.5f;
   tiling->factor_cl += 0.5f;
   // cells of _input_grid() are up to 4 pixels wide: keep them in place
@@ -647,6 +717,7 @@ void cleanup(dt_iop_module_t *self)
   _cache_t *cache = self->data;
   dt_geometry_map_unref(cache->map);
   dt_geometry_shading_unref(cache->shading);
+  for(int i = 0; i < RELIGHT3D_LIGHTS; i++) dt_free_align(cache->shadows[i].visibility);
   dt_pthread_mutex_destroy(&cache->lock);
   free(cache);
   self->data = NULL;
@@ -763,6 +834,8 @@ static void _update_lights(dt_iop_module_t *self)
   gtk_widget_set_visible(g->outer, spot);
   gtk_widget_set_visible(g->wrap, !ambient);
   gtk_widget_set_visible(g->offset, !ambient);
+  gtk_widget_set_visible(g->shadows, !ambient);
+  gtk_widget_set_visible(g->softness, !ambient && g->light.shadows[0]);
   for(int c = 0; c < 3; c++) gtk_widget_set_visible(g->position[c], !ambient);
 
   gtk_widget_set_sensitive(g->list, count > 0);
@@ -965,6 +1038,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *widget, void *previous)
     _stop_picking(self);
     _update_lights(self);
   }
+  else if(widget == g->shadows)
+    gtk_widget_set_visible(g->softness, p->shadows[i]);
   else if(widget == g->offset)
   {
     // move along the normal, so that what the position sliders did stays
@@ -1116,6 +1191,20 @@ static GtkWidget *_light_slider(dt_iop_module_t *self, const char *param, const 
   return slider;
 }
 
+static GtkWidget *_light_toggle(dt_iop_module_t *self, const char *param, const char *tooltip)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_introspection_field_t *f = self->get_f(param);
+  GtkWidget *toggle = dt_bauhaus_toggle_new(self);
+  dt_bauhaus_widget_set_field(toggle, (uint8_t *)&g->light + f->header.offset,
+                              f->header.type);
+  dt_bauhaus_widget_set_label(toggle, NULL, f->header.description);
+  dt_bauhaus_toggle_set_default(toggle, f->Bool.Default);
+  gtk_widget_set_tooltip_text(toggle, tooltip);
+  dt_gui_box_add(self->widget, toggle);
+  return toggle;
+}
+
 static GtkWidget *_pick_button(dt_iop_module_t *self, const char *label, const char *tooltip)
 {
   GtkWidget *button = gtk_toggle_button_new_with_label(_(label));
@@ -1170,6 +1259,12 @@ void gui_init(dt_iop_module_t *self)
                               _("brightness of the lit scene.\n"
                                 "the sky and other pixels without a surface do not change"));
 
+  gtk_widget_set_tooltip_text
+    (dt_bauhaus_slider_from_params(self, "thickness"),
+     _("how far things reach behind what the camera sees of them.\n"
+       "raise it when shadows have holes, lower it when thin things\n"
+       "cast shadows that are too long"));
+
   dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "lights")));
   g->add = dt_iop_button_new(self, N_("add light"), G_CALLBACK(_add_clicked),
                              FALSE, 0, 0, NULL, 0, NULL);
@@ -1203,12 +1298,7 @@ void gui_init(dt_iop_module_t *self)
        "ambient: the same light everywhere"));
   dt_gui_box_add(self->widget, g->type);
 
-  f = self->get_f("enabled[0]");
-  GtkWidget *enabled = dt_bauhaus_toggle_new(self);
-  dt_bauhaus_widget_set_field(enabled, &g->light.enabled[0], f->header.type);
-  dt_bauhaus_widget_set_label(enabled, NULL, f->header.description);
-  dt_bauhaus_toggle_set_default(enabled, TRUE);
-  dt_gui_box_add(self->widget, enabled);
+  _light_toggle(self, "enabled[0]", _("switch the light on or off"));
 
   g->place = _pick_button(self, N_("place light"),
                           _("then click the image to put the light in front of\n"
@@ -1242,7 +1332,12 @@ void gui_init(dt_iop_module_t *self)
   g->position[2] = _light_slider(self, "position_z[0]",
                                  _("moves the light away or towards the viewer.\n"
                                    "the camera is at 0"));
-  GtkWidget *const optional[] = { g->falloff, g->inner, g->outer, g->wrap, g->offset,
+  g->shadows = _light_toggle(self, "shadows[0]",
+                             _("let what is in the photo block the light.\n"
+                               "only what the camera sees can cast shadows"));
+  g->softness = _light_slider(self, "softness[0]",
+                              _("softness of the edges of shadows"));
+  GtkWidget *const optional[] = { g->shadows, g->softness, g->falloff, g->inner, g->outer, g->wrap, g->offset,
                                   g->position[0], g->position[1], g->position[2] };
   for(size_t n = 0; n < G_N_ELEMENTS(optional); n++)
     gtk_widget_set_no_show_all(optional[n], TRUE);

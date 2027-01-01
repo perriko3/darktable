@@ -109,6 +109,7 @@ typedef struct dt_geometry_light_t
   float inner;       // half angles of the cone in degrees: full light inside
   float outer;       // of inner, none outside of outer
   float wrap;        // 0 is Lambert, 1 lights up to the far side
+  float softness;    // of the edges of shadows, 0 to 1
 } dt_geometry_light_t;
 
 /* what lights do to an image: pixel * gain + specular, 4 floats per pixel of
@@ -121,12 +122,23 @@ typedef struct dt_geometry_shading_t
   float *specular;
 } dt_geometry_shading_t;
 
-/** light the surfaces of map. original is how much of the light in the photo
-    stays, specular the strength of highlights, and exposure a factor for the
-    result. NULL when out of memory */
+/** how much of the light gets past what is in its way, 0 to 1 per pixel of map.
+    only what the camera sees casts shadows, thickness is how far that reaches
+    behind the visible surface. color, falloff, cone and wrap do not matter.
+    free with dt_free_align(). NULL when out of memory */
+float *dt_geometry_visibility(const dt_geometry_map_t *map,
+                              const float ray[6],
+                              const dt_geometry_light_t *light,
+                              const float thickness);
+
+/** light the surfaces of map. visibility has the result of
+    dt_geometry_visibility() for each light, or NULL for no shadows. original is
+    how much of the light in the photo stays, specular the strength of
+    highlights, and exposure a factor for the result. NULL when out of memory */
 dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
                                          const float ray[6],
                                          const dt_geometry_light_t *lights,
+                                         const float *const *visibility,
                                          const int count,
                                          const float original,
                                          const float specular,

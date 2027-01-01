@@ -17,6 +17,7 @@
 */
 
 #include "common/geometry_map.h"
+#include "common/box_filters.h"
 #include "common/darktable.h"
 #include "common/math.h"
 
@@ -443,9 +444,114 @@ static _beam_t _get_beam(const dt_geometry_light_t *light)
   return beam;
 }
 
+// how far to look for something in the way of directional light
+#define SHADOW_RANGE 4.0f
+#define SHADOW_STEPS 64
+#define SHADOW_BATCH 16 // steps at once, a divisor of the above
+
+// rays are marched to the light through the depth map: what lies behind the
+// surface seen there, but not by more than thickness, is in the way
+float *dt_geometry_visibility(const dt_geometry_map_t *map,
+                              const float ray[6],
+                              const dt_geometry_light_t *light,
+                              const float thickness)
+{
+  const _beam_t beam = _get_beam(light);
+  const int width = map->width, height = map->height;
+  // from the slopes x / depth and y / depth back to pixels
+  const float det = ray[0] * ray[4] - ray[1] * ray[3];
+  if(fabsf(det) < 1e-12f) return NULL;
+  const float xx = width * ray[4] / det, xy = -width * ray[1] / det;
+  const float yx = -height * ray[3] / det, yy = height * ray[0] / det;
+
+  // the visibility, weighted by whether there is a surface, and that weight
+  float *const restrict lit = dt_alloc_align_float((size_t)2 * width * height);
+  float *const restrict visibility = dt_alloc_align_float((size_t)width * height);
+  if(!lit || !visibility)
+  {
+    dt_free_align(lit);
+    dt_free_align(visibility);
+    return NULL;
+  }
+  const float sharpness = 1.0f / (0.02f + 0.1f * light->softness);
+  const float *const restrict depths = map->depth;
+
+  DT_OMP_FOR()
+  for(int y = 0; y < height; y++)
+    for(int x = 0; x < width; x++)
+    {
+      const size_t k = (size_t)y * width + x;
+      const float z = map->depth[k];
+      lit[2 * k] = lit[2 * k + 1] = 0.0f;
+      if(!(z > 0.0f)) continue;
+
+      float point[3];
+      _surface_point(map, ray, x, y, z, point);
+      float l[3] = { beam.back[0], beam.back[1], beam.back[2] };
+      float distance = SHADOW_RANGE;
+      if(light->type != DT_GEOMETRY_LIGHT_DIRECTIONAL)
+      {
+        for(int c = 0; c < 3; c++) l[c] = light->position[c] - point[c];
+        distance = MAX(sqrtf(_dot(l, l)), 1e-4f);
+        for(int c = 0; c < 3; c++) l[c] /= distance;
+      }
+      // start just off the surface
+      for(int c = 0; c < 3; c++) point[c] += 0.01f * map->normal[3 * k + c];
+
+      // interleaved gradient noise: steps at the same distance would show as bands
+      float noise = 0.06711056f * x + 0.00583715f * y;
+      noise = 52.9829189f * (noise - floorf(noise));
+      noise -= floorf(noise);
+
+      // along the ray, depth and column and row times depth are linear
+      const float depth0 = -point[2], depth1 = -l[2];
+      const float rx0 = point[0] - ray[2] * depth0, rx1 = l[0] - ray[2] * depth1;
+      const float ry0 = point[1] - ray[5] * depth0, ry1 = l[1] - ray[5] * depth1;
+      const float col0 = xx * rx0 + xy * ry0, col1 = xx * rx1 + xy * ry1;
+      const float row0 = yx * rx0 + yy * ry0, row1 = yx * rx1 + yy * ry1;
+      const float step = distance / SHADOW_STEPS;
+
+      float blocked = 0.0f;
+      for(int start = 0; start < SHADOW_STEPS && blocked < 1.0f; start += SHADOW_BATCH)
+      {
+        DT_OMP_SIMD(reduction(max : blocked))
+        for(int i = start; i < start + SHADOW_BATCH; i++)
+        {
+          const float s = step * (i + noise);
+          const float depth = depth0 + s * depth1;
+          const float inverse = 1.0f / MAX(depth, 1e-3f);
+          const float px = (col0 + s * col1) * inverse + 0.5f;
+          const float py = (row0 + s * row1) * inverse + 0.5f;
+          const gboolean inside = depth > 1e-3f && px >= 0.0f && px < width
+                                  && py >= 0.0f && py < height;
+          const int at = inside ? (int)py * width + (int)px : 0;
+          const float seen = depths[at];
+          const float behind = depth - seen;
+          const float bias = 0.012f * seen + 0.03f * s;
+          const float hit = CLIP((behind - bias) * sharpness)
+                            * CLIP((bias + thickness - behind) * sharpness);
+          blocked = MAX(blocked, inside && seen > 0.0f ? hit : 0.0f);
+        }
+      }
+      lit[2 * k] = 1.0f - blocked;
+      lit[2 * k + 1] = 1.0f;
+    }
+
+  // hard shadows get a minimum of blur too, or the noise would show
+  const int radius = MAX(roundf(0.04f * light->softness * MAX(width, height)), 1);
+  dt_box_mean(lit, height, width, 2, radius, 2);
+
+  DT_OMP_FOR_SIMD()
+  for(size_t k = 0; k < (size_t)width * height; k++)
+    visibility[k] = CLIP(lit[2 * k] / MAX(lit[2 * k + 1], 1e-6f));
+  dt_free_align(lit);
+  return visibility;
+}
+
 dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
                                          const float ray[6],
                                          const dt_geometry_light_t *lights,
+                                         const float *const *visibility,
                                          const int count,
                                          const float original,
                                          const float specular,
@@ -517,6 +623,15 @@ dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
           }
           const float ndl = _dot(n, l);
           const float lambert = CLIP((ndl + light->wrap) / (1.0f + light->wrap));
+          if(visibility && visibility[i])
+          {
+            // a face turned away is in its own shadow, which would undo the
+            // wrap: fade the shadow out there, the more the more it wraps
+            const float t = CLIP((ndl + 0.05f) / 0.15f);
+            const float away = 1.0f - t * t * (3.0f - 2.0f * t);
+            const float keep = 1.0f - away * MIN(1.0f, 5.0f * light->wrap);
+            reach *= 1.0f - (1.0f - visibility[i][k]) * keep;
+          }
 
           // Blinn: the normal against halfway between the light and the eye
           float half[3];
