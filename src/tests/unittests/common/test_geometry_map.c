@@ -32,6 +32,7 @@
 
 #include "common/darktable.h"
 #include "common/geometry_map.h"
+#include "common/math.h"
 
 #define W 192
 #define H 128
@@ -284,6 +285,74 @@ static void test_shade_point_light(void **state)
   dt_geometry_map_unref(map);
 }
 
+static void test_shade_light_types(void **state)
+{
+  dt_geometry_map_t *map = _make_wall();
+  const size_t center = (size_t)(H / 2) * W + W / 2;
+  const size_t side = center + W / 4; // 0.5 to the right
+
+  // a spot 1 in front of the center, which sees side at 26.6 degrees
+  dt_geometry_light_t lights[4] = {
+    { .type = DT_GEOMETRY_LIGHT_SPOT, .color = { 1.0f, 1.0f, 1.0f },
+      .position = { 0.0f, 0.0f, -1.0f }, .target = { 0.0f, 0.0f, -2.0f },
+      .inner = 10.0f, .outer = 20.0f },
+    { .type = DT_GEOMETRY_LIGHT_DIRECTIONAL, .color = { 1.0f, 1.0f, 1.0f },
+      .position = { 3.0f, 0.0f, 0.0f }, .target = { 0.0f, 0.0f, -4.0f },
+      .falloff = 5.0f },
+    { .type = DT_GEOMETRY_LIGHT_AMBIENT, .color = { 0.1f, 0.2f, 0.3f } },
+    { .type = DT_GEOMETRY_LIGHT_POINT, .color = { 0.5f, 0.5f, 0.5f },
+      .position = { 0.3f, 0.2f, -1.0f }, .falloff = 1.0f, .wrap = 0.5f } };
+
+  dt_geometry_shading_t *s = dt_geometry_shade(map, wall_ray, lights, 1, 0.0f, 0.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(fabsf(s->gain[4 * center] - 1.0f) < 1e-4f);
+  assert_true(s->gain[4 * side] == 0.0f);
+  dt_geometry_shading_unref(s);
+  // halfway in cosines the edge lets half of the light through
+  const float middle = acosf(0.5f * (cosf(deg2radf(10.0f)) + cosf(deg2radf(40.0f))));
+  lights[0].inner = 10.0f;
+  lights[0].outer = 40.0f;
+  lights[0].position[0] = -tanf(middle);
+  lights[0].target[0] = -tanf(middle);
+  s = dt_geometry_shade(map, wall_ray, lights, 1, 0.0f, 0.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(fabsf(s->gain[4 * center] - 0.5f * cosf(middle)) < 1e-4f);
+  dt_geometry_shading_unref(s);
+
+  // directional light is the same all over the wall, without any falloff
+  s = dt_geometry_shade(map, wall_ray, lights + 1, 1, 0.0f, 0.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(fabsf(s->gain[4 * center] - 0.8f) < 1e-4f);
+  assert_true(fabsf(s->gain[4 * side] - 0.8f) < 1e-4f);
+  dt_geometry_shading_unref(s);
+
+  s = dt_geometry_shade(map, wall_ray, lights + 2, 1, 0.5f, 1.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(fabsf(s->gain[4 * side + 1] - 0.7f) < 1e-5f);
+  assert_true(s->specular[4 * side] == 0.0f);
+  dt_geometry_shading_unref(s);
+
+  // lights add up
+  dt_geometry_shading_t *all = dt_geometry_shade(map, wall_ray, lights, 4, 0.0f, 0.5f, 1.0f);
+  dt_geometry_shading_t *one[4];
+  for(int i = 0; i < 4; i++)
+    one[i] = dt_geometry_shade(map, wall_ray, lights + i, 1, 0.0f, 0.5f, 1.0f);
+  for(size_t k = 4 * W; k < 4 * W * H; k++)
+  {
+    float gain = 0.0f, specular = 0.0f;
+    for(int i = 0; i < 4; i++)
+    {
+      gain += one[i]->gain[k];
+      specular += one[i]->specular[k];
+    }
+    assert_true(fabsf(all->gain[k] - gain) < 1e-5f);
+    assert_true(fabsf(all->specular[k] - specular) < 1e-5f);
+  }
+  for(int i = 0; i < 4; i++) dt_geometry_shading_unref(one[i]);
+  dt_geometry_shading_unref(all);
+  dt_geometry_map_unref(map);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -293,6 +362,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_resample_turns),
     cmocka_unit_test(test_surface),
     cmocka_unit_test(test_shade_point_light),
+    cmocka_unit_test(test_shade_light_types),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

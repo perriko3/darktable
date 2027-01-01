@@ -421,6 +421,28 @@ static inline float _pow32(const float x)
   return x16 * x16;
 }
 
+// what is the same all over the scene
+typedef struct _beam_t
+{
+  float back[3];    // unit vector against the direction of the light
+  float cos_outer;
+  float edge;       // 1 / the width of the soft edge, in cosines
+} _beam_t;
+
+static _beam_t _get_beam(const dt_geometry_light_t *light)
+{
+  _beam_t beam;
+  for(int c = 0; c < 3; c++) beam.back[c] = light->position[c] - light->target[c];
+  const float length = MAX(sqrtf(_dot(beam.back, beam.back)), 1e-12f);
+  for(int c = 0; c < 3; c++) beam.back[c] /= length;
+
+  // the edge is never sharper than half a degree
+  const float cos_inner = cosf(deg2radf(light->inner));
+  beam.cos_outer = cosf(deg2radf(MAX(light->outer, light->inner + 0.5f)));
+  beam.edge = 1.0f / MAX(cos_inner - beam.cos_outer, 1e-4f);
+  return beam;
+}
+
 dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
                                          const float ray[6],
                                          const dt_geometry_light_t *lights,
@@ -443,6 +465,14 @@ dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
     return NULL;
   }
 
+  _beam_t *const beams = g_try_malloc_n(MAX(count, 1), sizeof(_beam_t));
+  if(!beams)
+  {
+    dt_geometry_shading_unref(&s->shading);
+    return NULL;
+  }
+  for(int i = 0; i < count; i++) beams[i] = _get_beam(&lights[i]);
+
   DT_OMP_FOR()
   for(int y = 0; y < map->height; y++)
     for(int x = 0; x < map->width; x++)
@@ -463,12 +493,28 @@ dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
         for(int i = 0; i < count; i++)
         {
           const dt_geometry_light_t *const light = &lights[i];
-          float l[3];
-          for(int c = 0; c < 3; c++) l[c] = light->position[c] - point[c];
-          const float distance = MAX(sqrtf(_dot(l, l)), 1e-4f);
-          for(int c = 0; c < 3; c++) l[c] /= distance;
+          const _beam_t *const beam = &beams[i];
+          if(light->type == DT_GEOMETRY_LIGHT_AMBIENT)
+          {
+            for(int c = 0; c < 3; c++) diffuse[c] += light->color[c];
+            continue;
+          }
 
-          const float reach = 1.0f / (1.0f + light->falloff * distance * distance);
+          // towards the light, and how much of it gets here
+          float l[3] = { beam->back[0], beam->back[1], beam->back[2] };
+          float reach = 1.0f;
+          if(light->type != DT_GEOMETRY_LIGHT_DIRECTIONAL)
+          {
+            for(int c = 0; c < 3; c++) l[c] = light->position[c] - point[c];
+            const float distance = MAX(sqrtf(_dot(l, l)), 1e-4f);
+            for(int c = 0; c < 3; c++) l[c] /= distance;
+            reach = 1.0f / (1.0f + light->falloff * distance * distance);
+          }
+          if(light->type == DT_GEOMETRY_LIGHT_SPOT)
+          {
+            const float t = CLIP((_dot(l, beam->back) - beam->cos_outer) * beam->edge);
+            reach *= t * t * (3.0f - 2.0f * t);
+          }
           const float ndl = _dot(n, l);
           const float lambert = CLIP((ndl + light->wrap) / (1.0f + light->wrap));
 
@@ -492,6 +538,7 @@ dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
         s->shading.specular[4 * k + c] = surface ? exposure * shine[c] : 0.0f;
       }
     }
+  g_free(beams);
   return &s->shading;
 }
 

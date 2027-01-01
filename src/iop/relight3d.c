@@ -78,9 +78,10 @@ typedef struct dt_iop_relight3d_params_t
   float exposure;                      // $MIN: -3.0 $MAX: 3.0 $DEFAULT: 0.0 $DESCRIPTION: "exposure"
   float thickness;                     // $MIN: 0.1 $MAX: 3.0 $DEFAULT: 0.6 $DESCRIPTION: "shadow thickness"
 
-  // the lights, one array per property as the widget helpers address
-  // elements of plain arrays only. vectors are in the space of
-  // dt_geometry_map_t, anchors relative to the size of the pipe input
+  // the lights, one array of 4-byte elements per property: _copy_light()
+  // relies on that and on nothing else following. the slots in use come
+  // first. vectors are in the space of dt_geometry_map_t, anchors relative
+  // to the size of the pipe input
   dt_iop_relight3d_type_t type[RELIGHT3D_LIGHTS]; // $DEFAULT: DT_RELIGHT3D_NONE $DESCRIPTION: "type"
   gboolean enabled[RELIGHT3D_LIGHTS];  // $DEFAULT: TRUE $DESCRIPTION: "enabled"
   // linear, with Rec709 primaries
@@ -124,11 +125,14 @@ typedef struct dt_iop_relight3d_gui_data_t
   GtkWidget *view_mode;
   _view_t view;   // also read by the pipes, under the gui lock
 
-  // the controls of light 0
-  GtkWidget *place;
+  int current;    // the selected light
+  // the selected light is copied to slot 0 of this for its controls, as a
+  // bauhaus widget cannot change the field it edits
+  dt_iop_relight3d_params_t light;
+  GtkWidget *add, *remove, *list;
   GtkWidget *controls;
-  GtkWidget *color;
-  GtkWidget *offset;
+  GtkWidget *place, *aim;
+  GtkWidget *type, *color, *falloff, *inner, *outer, *wrap, *offset;
   GtkWidget *position[3];
 } dt_iop_relight3d_gui_data_t;
 
@@ -236,7 +240,7 @@ static int _get_lights(dt_iop_module_t *self,
   int count = 0;
   for(int i = 0; i < RELIGHT3D_LIGHTS; i++)
   {
-    if(d->type[i] != DT_RELIGHT3D_POINT || !d->enabled[i] || d->intensity[i] <= 0.0f)
+    if(d->type[i] == DT_RELIGHT3D_NONE || !d->enabled[i] || d->intensity[i] <= 0.0f)
       continue;
     dt_aligned_pixel_t color = { d->red[i], d->green[i], d->blue[i], 0.0f };
     if(profile)
@@ -247,12 +251,21 @@ static int _get_lights(dt_iop_module_t *self,
     }
     // a light cannot take light away, whatever the gamut
     dt_geometry_light_t *light = &lights[count++];
+    light->type = d->type[i] == DT_RELIGHT3D_SPOT        ? DT_GEOMETRY_LIGHT_SPOT
+                : d->type[i] == DT_RELIGHT3D_DIRECTIONAL ? DT_GEOMETRY_LIGHT_DIRECTIONAL
+                : d->type[i] == DT_RELIGHT3D_AMBIENT     ? DT_GEOMETRY_LIGHT_AMBIENT
+                                                         : DT_GEOMETRY_LIGHT_POINT;
     for(int c = 0; c < 3; c++)
       light->color[c] = d->intensity[i] * MAX(color[c], 0.0f);
     light->position[0] = d->position_x[i];
     light->position[1] = d->position_y[i];
     light->position[2] = d->position_z[i];
+    light->target[0] = d->target_x[i];
+    light->target[1] = d->target_y[i];
+    light->target[2] = d->target_z[i];
     light->falloff = d->falloff[i];
+    light->inner = d->inner[i];
+    light->outer = d->outer[i];
     light->wrap = d->wrap[i];
   }
   return count;
@@ -644,6 +657,26 @@ void cleanup(dt_iop_module_t *self)
 static gint _analyzing = 0;
 #endif
 
+static int _count_lights(const dt_iop_relight3d_params_t *p)
+{
+  int count = 0;
+  while(count < RELIGHT3D_LIGHTS && p->type[count] != DT_RELIGHT3D_NONE) count++;
+  return count;
+}
+
+// copy all properties of light src to light dst
+static void _copy_light(dt_iop_relight3d_params_t *to,
+                        const int dst,
+                        const dt_iop_relight3d_params_t *from,
+                        const int src)
+{
+  const size_t start = offsetof(dt_iop_relight3d_params_t, type);
+  const size_t array = RELIGHT3D_LIGHTS * sizeof(float);
+  for(size_t at = start; at < sizeof(dt_iop_relight3d_params_t); at += array)
+    memcpy((char *)to + at + dst * sizeof(float),
+           (const char *)from + at + src * sizeof(float), sizeof(float));
+}
+
 static void _update_info(dt_iop_module_t *self)
 {
   dt_iop_relight3d_gui_data_t *g = self->gui_data;
@@ -671,54 +704,174 @@ static void _update_info(dt_iop_module_t *self)
   gtk_label_set_text(GTK_LABEL(g->info), text);
   g_free(text);
 
+  gtk_widget_set_sensitive(g->add, present && _count_lights(p) < RELIGHT3D_LIGHTS);
   gtk_widget_set_sensitive(g->place, present);
+  gtk_widget_set_sensitive(g->aim, present);
 }
 
-static void _update_light(dt_iop_module_t *self)
+static const char *_type_name(const dt_iop_relight3d_type_t type)
+{
+  switch(type)
+  {
+    case DT_RELIGHT3D_SPOT: return _("spot");
+    case DT_RELIGHT3D_DIRECTIONAL: return _("directional");
+    case DT_RELIGHT3D_AMBIENT: return _("ambient");
+    default: return _("point");
+  }
+}
+
+// show the list of lights and the selected one
+static void _update_lights(dt_iop_module_t *self)
 {
   dt_iop_relight3d_gui_data_t *g = self->gui_data;
   const dt_iop_relight3d_params_t *p = self->params;
+  const int count = _count_lights(p);
+  g->current = CLAMP(g->current, 0, MAX(count - 1, 0));
+  const int i = g->current;
+
+  DT_ENTER_GUI_UPDATE();
+
+  dt_bauhaus_combobox_clear(g->list);
+  for(int n = 0; n < count; n++)
+  {
+    gchar *text = g_strdup_printf("%d: %s", n + 1, _type_name(p->type[n]));
+    dt_bauhaus_combobox_add(g->list, text);
+    g_free(text);
+  }
+  if(count) dt_bauhaus_combobox_set(g->list, i);
+
+  _copy_light(&g->light, 0, p, i);
+  if(!count) g->light.type[0] = DT_RELIGHT3D_POINT;
+  dt_bauhaus_update_from_field(self, NULL, NULL, NULL);
 
   // the button shows an encoded color
-  const dt_aligned_pixel_t linear = { p->red[0], p->green[0], p->blue[0], 0.0f };
+  const dt_aligned_pixel_t linear = { p->red[i], p->green[i], p->blue[i], 0.0f };
   dt_aligned_pixel_t XYZ, sRGB;
   dt_Rec709_to_XYZ_D50(linear, XYZ);
   dt_XYZ_to_sRGB(XYZ, sRGB);
   const GdkRGBA color = { CLIP(sRGB[0]), CLIP(sRGB[1]), CLIP(sRGB[2]), 1.0 };
   gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(g->color), &color);
 
-  gtk_widget_set_sensitive(g->controls, p->type[0] != DT_RELIGHT3D_NONE);
-}
+  const dt_iop_relight3d_type_t type = g->light.type[0];
+  const gboolean ambient = type == DT_RELIGHT3D_AMBIENT;
+  const gboolean directional = type == DT_RELIGHT3D_DIRECTIONAL;
+  const gboolean spot = type == DT_RELIGHT3D_SPOT;
+  gtk_widget_set_visible(g->place, !ambient);
+  gtk_widget_set_visible(g->aim, spot || directional);
+  gtk_widget_set_visible(g->falloff, !ambient && !directional);
+  gtk_widget_set_visible(g->inner, spot);
+  gtk_widget_set_visible(g->outer, spot);
+  gtk_widget_set_visible(g->wrap, !ambient);
+  gtk_widget_set_visible(g->offset, !ambient);
+  for(int c = 0; c < 3; c++) gtk_widget_set_visible(g->position[c], !ambient);
 
-static void _show_position(dt_iop_module_t *self)
-{
-  dt_iop_relight3d_gui_data_t *g = self->gui_data;
-  const dt_iop_relight3d_params_t *p = self->params;
-  DT_ENTER_GUI_UPDATE();
-  dt_bauhaus_slider_set(g->position[0], p->position_x[0]);
-  dt_bauhaus_slider_set(g->position[1], p->position_y[0]);
-  dt_bauhaus_slider_set(g->position[2], p->position_z[0]);
+  gtk_widget_set_sensitive(g->list, count > 0);
+  gtk_widget_set_sensitive(g->remove, count > 0);
+  gtk_widget_set_sensitive(g->controls, count > 0);
+
   DT_LEAVE_GUI_UPDATE();
 }
 
-// hang the light in front of the surface seen at (u, v) of the pipe input
-static gboolean _place_light(dt_iop_module_t *self, const float u, const float v)
+// the surface seen at (u, v) of the pipe input
+static gboolean _get_surface(dt_iop_module_t *self,
+                             const float u,
+                             const float v,
+                             float point[3],
+                             float normal[3])
 {
-  dt_iop_relight3d_params_t *p = self->params;
+  const dt_iop_relight3d_params_t *p = self->params;
   dt_geometry_map_t *map = _get_map(self, p, self->dev->image_storage.id);
-  float point[3], normal[3];
   const gboolean found = map && dt_geometry_map_surface(map, p->ray, u, v, point, normal);
   dt_geometry_map_unref(map);
-  if(!found) return FALSE;
+  return found;
+}
 
-  p->type[0] = DT_RELIGHT3D_POINT;
-  p->enabled[0] = TRUE;
-  p->anchor_x[0] = u;
-  p->anchor_y[0] = v;
-  p->position_x[0] = point[0] + p->offset[0] * normal[0];
-  p->position_y[0] = point[1] + p->offset[0] * normal[1];
-  p->position_z[0] = point[2] + p->offset[0] * normal[2];
+// (x, y) relative to the size of the finished image to the pipe input
+static gboolean _image_to_input(dt_iop_module_t *self,
+                                const float x,
+                                const float y,
+                                float *u,
+                                float *v)
+{
+  float width, height, iwidth, iheight;
+  dt_masks_get_image_size(&width, &height, &iwidth, &iheight);
+  float point[2] = { x * width, y * height };
+  if(iwidth <= 0.0f || iheight <= 0.0f
+     || !dt_dev_distort_backtransform(self->dev, point, 1))
+    return FALSE;
+  *u = point[0] / iwidth;
+  *v = point[1] / iheight;
   return TRUE;
+}
+
+// hang light i in front of the surface at (u, v)
+static gboolean _place_light(dt_iop_module_t *self, const int i, const float u, const float v)
+{
+  dt_iop_relight3d_params_t *p = self->params;
+  float point[3], normal[3];
+  if(!_get_surface(self, u, v, point, normal)) return FALSE;
+  p->anchor_x[i] = u;
+  p->anchor_y[i] = v;
+  p->position_x[i] = point[0] + p->offset[i] * normal[0];
+  p->position_y[i] = point[1] + p->offset[i] * normal[1];
+  p->position_z[i] = point[2] + p->offset[i] * normal[2];
+  return TRUE;
+}
+
+// point light i to the surface at (u, v)
+static gboolean _aim_light(dt_iop_module_t *self, const int i, const float u, const float v)
+{
+  dt_iop_relight3d_params_t *p = self->params;
+  float point[3], normal[3];
+  if(!_get_surface(self, u, v, point, normal)) return FALSE;
+  p->aim_x[i] = u;
+  p->aim_y[i] = v;
+  p->target_x[i] = point[0];
+  p->target_y[i] = point[1];
+  p->target_z[i] = point[2];
+  return TRUE;
+}
+
+static void _lights_changed(dt_iop_module_t *self)
+{
+  _update_info(self);
+  _update_lights(self);
+  dt_dev_add_history_item(self->dev, self, TRUE);
+}
+
+static void _add_clicked(GtkWidget *widget, dt_iop_module_t *self)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  dt_iop_relight3d_params_t *p = self->params;
+  const int i = _count_lights(p);
+  float u, v;
+  if(i == RELIGHT3D_LIGHTS || !_image_to_input(self, 0.5f, 0.5f, &u, &v)) return;
+
+  _copy_light(p, i, self->default_params, i);
+  if(!_place_light(self, i, u, v) || !_aim_light(self, i, u, v)) return;
+  p->type[i] = DT_RELIGHT3D_POINT;
+  g->current = i;
+  _lights_changed(self);
+}
+
+static void _remove_clicked(GtkWidget *widget, dt_iop_module_t *self)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  dt_iop_relight3d_params_t *p = self->params;
+  const int count = _count_lights(p);
+  if(g->current >= count) return;
+
+  for(int i = g->current; i < count - 1; i++) _copy_light(p, i, p, i + 1);
+  _copy_light(p, count - 1, self->default_params, count - 1);
+  _lights_changed(self);
+}
+
+static void _list_changed(GtkWidget *widget, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  g->current = dt_bauhaus_combobox_get(widget);
+  _update_lights(self);
 }
 
 static void _color_set(GtkColorButton *widget, dt_iop_module_t *self)
@@ -730,17 +883,35 @@ static void _color_set(GtkColorButton *widget, dt_iop_module_t *self)
   const dt_aligned_pixel_t sRGB = { c.red, c.green, c.blue, 0.0f };
   dt_aligned_pixel_t linear;
   dt_sRGB_to_linear_sRGB(sRGB, linear);
-  p->red[0] = linear[0];
-  p->green[0] = linear[1];
-  p->blue[0] = linear[2];
+  const int i = ((dt_iop_relight3d_gui_data_t *)self->gui_data)->current;
+  p->red[i] = linear[0];
+  p->green[i] = linear[1];
+  p->blue[i] = linear[2];
+  _update_lights(self);
   dt_dev_add_history_item(self->dev, self, TRUE);
 }
 
-static void _place_toggled(GtkToggleButton *button, dt_iop_module_t *self)
+// "place light" and "aim light": only one of them waits for a click
+static void _pick_toggled(GtkToggleButton *button, dt_iop_module_t *self)
 {
-  const gboolean active = gtk_toggle_button_get_active(button);
-  if(active) dt_iop_request_focus(self);
-  dt_control_hinter_message(active ? _("click the image to place the light there") : "");
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(gtk_toggle_button_get_active(button))
+  {
+    const gboolean place = GTK_WIDGET(button) == g->place;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(place ? g->aim : g->place), FALSE);
+    dt_iop_request_focus(self);
+    dt_control_hinter_message(place ? _("click the image to place the light there")
+                                    : _("click the image to point the light there"));
+  }
+  else
+    dt_control_hinter_message("");
+}
+
+static void _stop_picking(dt_iop_module_t *self)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->place), FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->aim), FALSE);
 }
 
 int button_pressed(dt_iop_module_t *self,
@@ -752,44 +923,61 @@ int button_pressed(dt_iop_module_t *self,
                    const uint32_t state,
                    const float zoom_scale)
 {
-  dt_iop_relight3d_gui_data_t *g = self->gui_data;
-  if(which != GDK_BUTTON_PRIMARY
-     || !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->place)))
-    return 0;
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const gboolean place = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->place));
+  const gboolean aim = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->aim));
+  if(which != GDK_BUTTON_PRIMARY || !(place || aim)) return 0;
 
-  float width, height, iwidth, iheight;
-  dt_masks_get_image_size(&width, &height, &iwidth, &iheight);
-  float point[2] = { pzx * width, pzy * height };
-  if(iwidth > 0.0f && iheight > 0.0f
-     && dt_dev_distort_backtransform(self->dev, point, 1)
-     && _place_light(self, point[0] / iwidth, point[1] / iheight))
-  {
-    dt_iop_gui_update(self);
-    dt_dev_add_history_item(self->dev, self, TRUE);
-  }
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->place), FALSE);
+  float u, v;
+  if(_image_to_input(self, pzx, pzy, &u, &v)
+     && (place ? _place_light(self, g->current, u, v) : _aim_light(self, g->current, u, v)))
+    _lights_changed(self);
+  _stop_picking(self);
   return 1;
+}
+
+static float _default_intensity(const dt_iop_relight3d_type_t type)
+{
+  switch(type)
+  {
+    case DT_RELIGHT3D_SPOT: return 4.0f;
+    case DT_RELIGHT3D_DIRECTIONAL: return 1.0f;
+    case DT_RELIGHT3D_AMBIENT: return 0.1f;
+    default: return 3.0f;
+  }
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *widget, void *previous)
 {
   const dt_iop_relight3d_gui_data_t *g = self->gui_data;
   dt_iop_relight3d_params_t *p = self->params;
-  if(!widget || widget != g->offset) return;
+  if(!widget || !gtk_widget_is_ancestor(widget, g->controls)) return;
 
-  // move along the normal, so that what the position sliders did stays
-  dt_geometry_map_t *map = _get_map(self, p, self->dev->image_storage.id);
-  float point[3], normal[3];
-  if(map && dt_geometry_map_surface(map, p->ray, p->anchor_x[0], p->anchor_y[0],
-                                    point, normal))
+  const int i = g->current;
+  if(i >= _count_lights(p)) return;
+  _copy_light(p, i, &g->light, 0);
+
+  if(widget == g->type)
   {
-    const float by = p->offset[0] - *(const float *)previous;
-    p->position_x[0] += by * normal[0];
-    p->position_y[0] += by * normal[1];
-    p->position_z[0] += by * normal[2];
-    _show_position(self);
+    // the types differ a lot in how much light arrives
+    if(p->intensity[i] == _default_intensity(*(const int *)previous))
+      p->intensity[i] = _default_intensity(p->type[i]);
+    _stop_picking(self);
+    _update_lights(self);
   }
-  dt_geometry_map_unref(map);
+  else if(widget == g->offset)
+  {
+    // move along the normal, so that what the position sliders did stays
+    float point[3], normal[3];
+    if(_get_surface(self, p->anchor_x[i], p->anchor_y[i], point, normal))
+    {
+      const float by = p->offset[i] - *(const float *)previous;
+      p->position_x[i] += by * normal[0];
+      p->position_y[i] += by * normal[1];
+      p->position_z[i] += by * normal[2];
+      _update_lights(self);
+    }
+  }
 }
 
 #ifdef HAVE_AI
@@ -889,7 +1077,7 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
 {
   const dt_iop_relight3d_gui_data_t *g = self->gui_data;
   if(!g) return;
-  if(!in) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->place), FALSE);
+  if(!in) _stop_picking(self);
   if(g->view != VIEW_NONE)
     dt_dev_reprocess_center(self->dev, self->iop_order);
 }
@@ -902,23 +1090,41 @@ void gui_reset(dt_iop_module_t *self)
 void change_image(dt_iop_module_t *self)
 {
   _reset_view(self);
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(g) g->current = 0;
 }
 
 void gui_update(dt_iop_module_t *self)
 {
   _update_info(self);
-  _update_light(self);
+  _update_lights(self);
 }
 
-static GtkWidget *_light_slider(dt_iop_module_t *self,
-                                const char *param,
-                                const char *label,
-                                const char *tooltip)
+// a slider for a property of the selected light. as
+// dt_bauhaus_slider_from_params(), which binds to self->params only
+static GtkWidget *_light_slider(dt_iop_module_t *self, const char *param, const char *tooltip)
 {
-  GtkWidget *slider = dt_bauhaus_slider_from_params(self, param);
-  dt_bauhaus_widget_set_label(slider, NULL, label);
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_introspection_field_t *f = self->get_f(param);
+  GtkWidget *slider = dt_bauhaus_slider_new_with_range_and_feedback
+    (self, f->Float.Min, f->Float.Max, 0, f->Float.Default, 2, 1);
+  dt_bauhaus_widget_set_field(slider, (uint8_t *)&g->light + f->header.offset,
+                              f->header.type);
+  dt_bauhaus_widget_set_label(slider, NULL, f->header.description);
   gtk_widget_set_tooltip_text(slider, tooltip);
+  dt_gui_box_add(self->widget, slider);
   return slider;
+}
+
+static GtkWidget *_pick_button(dt_iop_module_t *self, const char *label, const char *tooltip)
+{
+  GtkWidget *button = gtk_toggle_button_new_with_label(_(label));
+  gtk_widget_set_tooltip_text(button, tooltip);
+  g_signal_connect(G_OBJECT(button), "toggled", G_CALLBACK(_pick_toggled), self);
+  dt_action_define_iop(self, NULL, label, button, &dt_action_def_toggle);
+  // which of them is there depends on the type of the light
+  gtk_widget_set_no_show_all(button, TRUE);
+  return button;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -964,19 +1170,53 @@ void gui_init(dt_iop_module_t *self)
                               _("brightness of the lit scene.\n"
                                 "the sky and other pixels without a surface do not change"));
 
-  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "light")));
-  g->place = gtk_toggle_button_new_with_label(_("place light"));
-  gtk_widget_set_tooltip_text(g->place,
-                              _("then click the image to put the light in front of\n"
-                                "the surface there"));
-  g_signal_connect(G_OBJECT(g->place), "toggled", G_CALLBACK(_place_toggled), self);
-  dt_action_define_iop(self, NULL, N_("place light"), g->place, &dt_action_def_toggle);
-  dt_gui_box_add(self->widget, g->place);
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "lights")));
+  g->add = dt_iop_button_new(self, N_("add light"), G_CALLBACK(_add_clicked),
+                             FALSE, 0, 0, NULL, 0, NULL);
+  gtk_widget_set_tooltip_text(g->add, _("add a light in the center of the image, 8 at most"));
+  g->remove = dt_iop_button_new(self, N_("remove light"), G_CALLBACK(_remove_clicked),
+                                FALSE, 0, 0, NULL, 0, NULL);
+  gtk_widget_set_tooltip_text(g->remove, _("remove the selected light"));
+  dt_gui_box_add(self->widget, dt_gui_hbox(dt_gui_expand(g->add), dt_gui_expand(g->remove)));
+
+  g->list = dt_bauhaus_combobox_new_full(DT_ACTION(self), NULL, N_("light"),
+                                         _("the light to change with the controls below"),
+                                         0, (GtkCallback)_list_changed, self, NULL);
+  dt_gui_box_add(self->widget, g->list);
 
   GtkWidget *const main_box = self->widget;
   g->controls = self->widget = dt_gui_vbox();
+  _copy_light(&g->light, 0, self->default_params, 0);
+  g->light.type[0] = DT_RELIGHT3D_POINT;
 
-  dt_bauhaus_toggle_from_params(self, "enabled[0]");
+  const dt_introspection_field_t *f = self->get_f("type[0]");
+  g->type = dt_bauhaus_combobox_new(self);
+  dt_bauhaus_widget_set_field(g->type, &g->light.type[0], f->header.type);
+  dt_action_t *action = dt_bauhaus_widget_set_label(g->type, NULL, f->header.description);
+  dt_bauhaus_combobox_add_introspection(g->type, action, f->Enum.values,
+                                        DT_RELIGHT3D_POINT, DT_RELIGHT3D_AMBIENT);
+  gtk_widget_set_tooltip_text
+    (g->type,
+     _("point: shines to all sides\n"
+       "spot: shines in a cone\n"
+       "directional: parallel light from far away, as from the sun\n"
+       "ambient: the same light everywhere"));
+  dt_gui_box_add(self->widget, g->type);
+
+  f = self->get_f("enabled[0]");
+  GtkWidget *enabled = dt_bauhaus_toggle_new(self);
+  dt_bauhaus_widget_set_field(enabled, &g->light.enabled[0], f->header.type);
+  dt_bauhaus_widget_set_label(enabled, NULL, f->header.description);
+  dt_bauhaus_toggle_set_default(enabled, TRUE);
+  dt_gui_box_add(self->widget, enabled);
+
+  g->place = _pick_button(self, N_("place light"),
+                          _("then click the image to put the light in front of\n"
+                            "the surface there"));
+  g->aim = _pick_button(self, N_("aim light"),
+                        _("then click the image to point the light at\n"
+                          "the surface there"));
+  dt_gui_box_add(self->widget, dt_gui_hbox(dt_gui_expand(g->place), dt_gui_expand(g->aim)));
 
   g->color = gtk_color_button_new();
   gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->color), FALSE);
@@ -985,26 +1225,29 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *label = dt_ui_label_new(_("color"));
   dt_gui_box_add(self->widget, dt_gui_hbox(dt_gui_expand(label), g->color));
 
-  _light_slider(self, "intensity[0]", N_("intensity"), _("brightness of the light"));
-  _light_slider(self, "falloff[0]", N_("falloff"),
-                _("how fast the light fades with distance, 0 is not at all"));
-  _light_slider(self, "wrap[0]", N_("wrap"),
-                _("lets light reach around surfaces, as from a larger source"));
-  g->offset = _light_slider(self, "offset[0]", N_("distance from surface"),
+  _light_slider(self, "intensity[0]", _("brightness of the light"));
+  g->falloff = _light_slider(self, "falloff[0]",
+                             _("how fast the light fades with distance, 0 is not at all"));
+  g->inner = _light_slider(self, "inner[0]", _("half angle of the fully lit part of the cone"));
+  g->outer = _light_slider(self, "outer[0]", _("half angle at which the cone ends"));
+  dt_bauhaus_slider_set_format(g->inner, "\302\260");
+  dt_bauhaus_slider_set_format(g->outer, "\302\260");
+  g->wrap = _light_slider(self, "wrap[0]",
+                          _("lets light reach around surfaces, as from a larger source"));
+  g->offset = _light_slider(self, "offset[0]",
                             _("moves the light away from the surface it was placed at.\n"
                               "1 is the median distance of the scene"));
-  const char *const params[3] = { "position_x[0]", "position_y[0]", "position_z[0]" };
-  const char *const labels[3] = { N_("horizontal position"), N_("vertical position"),
-                                  N_("position in depth") };
-  const char *const tooltips[3] = { _("moves the light left or right"),
-                                    _("moves the light down or up"),
-                                    _("moves the light away or towards the viewer.\n"
-                                      "the camera is at 0") };
+  g->position[0] = _light_slider(self, "position_x[0]", _("moves the light left or right"));
+  g->position[1] = _light_slider(self, "position_y[0]", _("moves the light down or up"));
+  g->position[2] = _light_slider(self, "position_z[0]",
+                                 _("moves the light away or towards the viewer.\n"
+                                   "the camera is at 0"));
+  GtkWidget *const optional[] = { g->falloff, g->inner, g->outer, g->wrap, g->offset,
+                                  g->position[0], g->position[1], g->position[2] };
+  for(size_t n = 0; n < G_N_ELEMENTS(optional); n++)
+    gtk_widget_set_no_show_all(optional[n], TRUE);
   for(int c = 0; c < 3; c++)
-  {
-    g->position[c] = _light_slider(self, params[c], labels[c], tooltips[c]);
     dt_bauhaus_slider_set_soft_range(g->position[c], -5.0f, 5.0f);
-  }
 
   self->widget = main_box;
   dt_gui_box_add(self->widget, g->controls);

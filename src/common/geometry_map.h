@@ -89,13 +89,25 @@ gboolean dt_geometry_map_surface(const dt_geometry_map_t *map,
                                  float point[3],
                                  float normal[3]);
 
-/* a point light. vectors are in the space of the map: x right, y up, z towards
-   the viewer, the camera in the origin and the median depth 1 */
+typedef enum dt_geometry_light_type_t
+{
+  DT_GEOMETRY_LIGHT_POINT,       // from position to all sides
+  DT_GEOMETRY_LIGHT_SPOT,        // from position, in a cone around target
+  DT_GEOMETRY_LIGHT_DIRECTIONAL, // parallel, along position to target
+  DT_GEOMETRY_LIGHT_AMBIENT,     // the same everywhere
+} dt_geometry_light_type_t;
+
+/* vectors are in the space of the map: x right, y up, z towards the viewer,
+   the camera in the origin and the median depth 1 */
 typedef struct dt_geometry_light_t
 {
+  dt_geometry_light_type_t type;
   float color[3];    // linear, times the intensity
   float position[3];
-  float falloff;     // of 1 / (1 + falloff * distance^2)
+  float target[3];
+  float falloff;     // of 1 / (1 + falloff * distance^2), point and spot only
+  float inner;       // half angles of the cone in degrees: full light inside
+  float outer;       // of inner, none outside of outer
   float wrap;        // 0 is Lambert, 1 lights up to the far side
 } dt_geometry_light_t;
 
