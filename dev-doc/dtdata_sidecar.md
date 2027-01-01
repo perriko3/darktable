@@ -100,7 +100,7 @@ registers a scanner from `init_global()`, "given a params blob and its
 version, which entry does it reference", together with the entry kinds it
 writes. The sweep only removes entries of a registered kind, so a build
 that lacks the producer of some kind leaves those entries alone.
-`rasterfile` registers for the `mask` kind, `relight3d` for `depth`.
+`rasterfile` registers for the `mask` kind, `relight3d` and `depthmask` for `depth`.
 
 A scanner returning -1 cancels the sweep for that image, but that only
 covers rows that reach the sweep unchanged. Known limitation: history

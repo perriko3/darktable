@@ -41,6 +41,7 @@ build/lib/darktable/plugins/introspection_defringe.c
 build/lib/darktable/plugins/introspection_demosaic.c
 build/lib/darktable/plugins/introspection_demosaicscale.c
 build/lib/darktable/plugins/introspection_denoiseprofile.c
+build/lib/darktable/plugins/introspection_depthmask.c
 build/lib/darktable/plugins/introspection_diffuse.c
 build/lib/darktable/plugins/introspection_dither.c
 build/lib/darktable/plugins/introspection_enlargecanvas.c
@@ -324,6 +325,7 @@ src/iop/demosaicing/vng.c
 src/iop/demosaicing/xtrans.c
 src/iop/demosaicscale.c
 src/iop/denoiseprofile.c
+src/iop/depthmask.c
 src/iop/diffuse.c
 src/iop/dither.c
 src/iop/enlargecanvas.c
