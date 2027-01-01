@@ -79,6 +79,13 @@ dt_geometry_map_t *dt_geometry_map_decode(const float *const plane,
                                           const float log_near,
                                           const float log_far);
 
+/** where point is seen, relative to the size of the map. FALSE when it is not in
+    front of the camera */
+gboolean dt_geometry_project(const float ray[6],
+                             const float point[3],
+                             float *u,
+                             float *v);
+
 /** the point and normal of the surface nearest to (u, v), a position relative
     to the size of the map. ray is that of dt_ai_geometry_t. FALSE when the
     map has no surface at all */

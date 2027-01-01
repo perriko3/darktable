@@ -236,6 +236,28 @@ static void test_surface(void **state)
   dt_geometry_map_unref(map);
 }
 
+static void test_project(void **state)
+{
+  dt_geometry_map_t *map = _make_wall();
+  // a camera that is turned and off center, as after flipping a photo
+  const float turned[6] = { 0.1f, -0.9f, 0.45f, -1.2f, 0.05f, 0.5f };
+  const float *const rays[2] = { wall_ray, turned };
+  for(int r = 0; r < 2; r++)
+    for(int y = 1; y < H; y += 9)
+      for(int x = 0; x < W; x += 7)
+      {
+        const float u = (float)x / W, v = (float)y / H;
+        float point[3], normal[3], pu, pv;
+        assert_true(dt_geometry_map_surface(map, rays[r], u, v, point, normal));
+        assert_true(dt_geometry_project(rays[r], point, &pu, &pv));
+        assert_true(fabsf(pu - u) < 1e-5f && fabsf(pv - v) < 1e-5f);
+      }
+  float u, v;
+  const float behind[3] = { 0.0f, 0.0f, 0.5f };
+  assert_false(dt_geometry_project(wall_ray, behind, &u, &v));
+  dt_geometry_map_unref(map);
+}
+
 static void test_shade_point_light(void **state)
 {
   dt_geometry_map_t *map = _make_wall();
@@ -414,6 +436,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_storage_round_trip),
     cmocka_unit_test(test_resample_turns),
     cmocka_unit_test(test_surface),
+    cmocka_unit_test(test_project),
     cmocka_unit_test(test_shade_point_light),
     cmocka_unit_test(test_shade_light_types),
     cmocka_unit_test(test_visibility),

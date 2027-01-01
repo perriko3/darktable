@@ -36,6 +36,7 @@
 #include "develop/masks.h"
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
+#include "gui/draw.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 #include "views/view.h"
@@ -118,6 +119,14 @@ typedef enum _view_t
   VIEW_VALID,
 } _view_t;
 
+// what of a light can be dragged on the image
+typedef enum _handle_t
+{
+  HANDLE_NONE,
+  HANDLE_LIGHT, // the surface the light was placed at
+  HANDLE_AIM,   // the surface a spot or directional light points at
+} _handle_t;
+
 typedef struct dt_iop_relight3d_gui_data_t
 {
   GtkWidget *info;
@@ -135,6 +144,12 @@ typedef struct dt_iop_relight3d_gui_data_t
   GtkWidget *type, *color, *falloff, *inner, *outer, *wrap, *offset;
   GtkWidget *shadows, *softness;
   GtkWidget *position[3];
+
+  gboolean present;    // there is geometry to place lights on
+  _handle_t handle;    // under the pointer, or being dragged
+  int handle_light;
+  gboolean dragging;
+  float grab_x, grab_y; // from the pointer to the center of the handle
 } dt_iop_relight3d_gui_data_t;
 
 typedef struct dt_iop_relight3d_global_data_t
@@ -151,10 +166,11 @@ typedef struct _shadow_t
 
 typedef struct _cache_t
 {
-  dt_pthread_mutex_t lock;
+  dt_pthread_mutex_t lock; // of the map, never held for long: the gui takes it too
   dt_hash_t hash;
   dt_geometry_map_t *map; // NULL with a valid hash: reading it failed
   guint generation;       // of the sidecars when it failed
+  dt_pthread_mutex_t shading_lock; // of what follows, held while the pipes compute
   dt_hash_t shading_hash;
   dt_geometry_shading_t *shading;
   // the slowest part, kept per light so that a change to one of them, or to a
@@ -358,7 +374,7 @@ static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
   hash = dt_hash(hash, lights, count * sizeof(lights[0]));
 
   _cache_t *cache = self->data;
-  dt_pthread_mutex_lock(&cache->lock);
+  dt_pthread_mutex_lock(&cache->shading_lock);
   if(!cache->shading || cache->shading_hash != hash)
   {
     dt_geometry_shading_unref(cache->shading);
@@ -370,7 +386,7 @@ static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
     cache->shading_hash = hash;
   }
   dt_geometry_shading_t *shading = dt_geometry_shading_ref(cache->shading);
-  dt_pthread_mutex_unlock(&cache->lock);
+  dt_pthread_mutex_unlock(&cache->shading_lock);
   dt_geometry_map_unref(map);
   return shading;
 }
@@ -706,6 +722,7 @@ void init(dt_iop_module_t *self)
   dt_iop_default_init(self);
   _cache_t *cache = calloc(1, sizeof(_cache_t));
   dt_pthread_mutex_init(&cache->lock);
+  dt_pthread_mutex_init(&cache->shading_lock);
   cache->hash = DT_INVALID_HASH;
   cache->shading_hash = DT_INVALID_HASH;
   self->data = cache;
@@ -719,6 +736,7 @@ void cleanup(dt_iop_module_t *self)
   dt_geometry_shading_unref(cache->shading);
   for(int i = 0; i < RELIGHT3D_LIGHTS; i++) dt_free_align(cache->shadows[i].visibility);
   dt_pthread_mutex_destroy(&cache->lock);
+  dt_pthread_mutex_destroy(&cache->shading_lock);
   free(cache);
   self->data = NULL;
 }
@@ -775,6 +793,7 @@ static void _update_info(dt_iop_module_t *self)
   gtk_label_set_text(GTK_LABEL(g->info), text);
   g_free(text);
 
+  g->present = present;
   gtk_widget_set_sensitive(g->add, present && _count_lights(p) < RELIGHT3D_LIGHTS);
   gtk_widget_set_sensitive(g->place, present);
   gtk_widget_set_sensitive(g->aim, present);
@@ -789,6 +808,16 @@ static const char *_type_name(const dt_iop_relight3d_type_t type)
     case DT_RELIGHT3D_AMBIENT: return _("ambient");
     default: return _("point");
   }
+}
+
+// the color of light i, encoded as widgets and cairo want it
+static GdkRGBA _display_color(const dt_iop_relight3d_params_t *p, const int i)
+{
+  const dt_aligned_pixel_t linear = { p->red[i], p->green[i], p->blue[i], 0.0f };
+  dt_aligned_pixel_t XYZ, sRGB;
+  dt_Rec709_to_XYZ_D50(linear, XYZ);
+  dt_XYZ_to_sRGB(XYZ, sRGB);
+  return (GdkRGBA){ CLIP(sRGB[0]), CLIP(sRGB[1]), CLIP(sRGB[2]), 1.0 };
 }
 
 // show the list of lights and the selected one
@@ -815,12 +844,7 @@ static void _update_lights(dt_iop_module_t *self)
   if(!count) g->light.type[0] = DT_RELIGHT3D_POINT;
   dt_bauhaus_update_from_field(self, NULL, NULL, NULL);
 
-  // the button shows an encoded color
-  const dt_aligned_pixel_t linear = { p->red[i], p->green[i], p->blue[i], 0.0f };
-  dt_aligned_pixel_t XYZ, sRGB;
-  dt_Rec709_to_XYZ_D50(linear, XYZ);
-  dt_XYZ_to_sRGB(XYZ, sRGB);
-  const GdkRGBA color = { CLIP(sRGB[0]), CLIP(sRGB[1]), CLIP(sRGB[2]), 1.0 };
+  const GdkRGBA color = _display_color(p, i);
   gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(g->color), &color);
 
   const dt_iop_relight3d_type_t type = g->light.type[0];
@@ -874,6 +898,28 @@ static gboolean _image_to_input(dt_iop_module_t *self,
     return FALSE;
   *u = point[0] / iwidth;
   *v = point[1] / iheight;
+  return TRUE;
+}
+
+// the other way round, for count pairs of (u, v) in place
+static gboolean _input_to_image(dt_iop_module_t *self, float *points, const int count)
+{
+  float width, height, iwidth, iheight;
+  dt_masks_get_image_size(&width, &height, &iwidth, &iheight);
+  if(width <= 0.0f || height <= 0.0f || iwidth <= 0.0f || iheight <= 0.0f) return FALSE;
+  for(int i = 0; i < count; i++)
+  {
+    points[2 * i] *= iwidth;
+    points[2 * i + 1] *= iheight;
+  }
+  if(!dt_dev_distort_transform(self->dev, points, count)) return FALSE;
+  for(int i = 0; i < count; i++)
+  {
+    points[2 * i] /= width;
+    points[2 * i + 1] /= height;
+    // while the pipe is set up the modules may not know their sizes yet
+    if(!isfinite(points[2 * i]) || !isfinite(points[2 * i + 1])) return FALSE;
+  }
   return TRUE;
 }
 
@@ -945,6 +991,7 @@ static void _list_changed(GtkWidget *widget, dt_iop_module_t *self)
   dt_iop_relight3d_gui_data_t *g = self->gui_data;
   g->current = dt_bauhaus_combobox_get(widget);
   _update_lights(self);
+  dt_control_queue_redraw_center();
 }
 
 static void _color_set(GtkColorButton *widget, dt_iop_module_t *self)
@@ -987,6 +1034,242 @@ static void _stop_picking(dt_iop_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->aim), FALSE);
 }
 
+static gboolean _has_place(const dt_iop_relight3d_type_t type)
+{
+  return type != DT_RELIGHT3D_NONE && type != DT_RELIGHT3D_AMBIENT;
+}
+
+static gboolean _has_aim(const dt_iop_relight3d_type_t type)
+{
+  return type == DT_RELIGHT3D_SPOT || type == DT_RELIGHT3D_DIRECTIONAL;
+}
+
+static gboolean _shows_handles(const dt_iop_module_t *self)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  // a mask that is being edited has the pointer
+  return g && self->enabled && g->present && !self->dev->form_visible
+         && !dt_iop_canvas_not_sensitive(self->dev);
+}
+
+static float _handle_radius(const float zoom_scale)
+{
+  return DT_PIXEL_APPLY_DPI(8.0f) / zoom_scale;
+}
+
+// what is at (x, y), relative to the size of the finished image
+static _handle_t _find_handle(dt_iop_module_t *self,
+                              const float x,
+                              const float y,
+                              const float zoom_scale,
+                              int *light,
+                              float *dx,
+                              float *dy)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_iop_relight3d_params_t *p = self->params;
+  const int count = _count_lights(p);
+  if(!_shows_handles(self) || !count) return HANDLE_NONE;
+
+  float points[4 * RELIGHT3D_LIGHTS];
+  for(int i = 0; i < count; i++)
+  {
+    points[4 * i] = p->anchor_x[i];
+    points[4 * i + 1] = p->anchor_y[i];
+    points[4 * i + 2] = p->aim_x[i];
+    points[4 * i + 3] = p->aim_y[i];
+  }
+  if(!_input_to_image(self, points, 2 * count)) return HANDLE_NONE;
+
+  float width, height;
+  dt_dev_get_preview_size(self->dev, &width, &height);
+  float best = sqf(1.5f * _handle_radius(zoom_scale));
+  _handle_t found = HANDLE_NONE;
+  // the selected light is drawn on top and comes first. of two handles in the
+  // same place the one of the light wins
+  for(int n = 0; n < count; n++)
+  {
+    const int i = (g->current + n) % count;
+    for(_handle_t handle = HANDLE_LIGHT; handle <= HANDLE_AIM; handle++)
+    {
+      if(!(handle == HANDLE_LIGHT ? _has_place(p->type[i]) : _has_aim(p->type[i]))) continue;
+      const float *const at = points + 4 * i + (handle == HANDLE_AIM ? 2 : 0);
+      const float distance = sqf((at[0] - x) * width) + sqf((at[1] - y) * height);
+      if(distance >= best) continue;
+      best = distance;
+      found = handle;
+      *light = i;
+      *dx = at[0] - x;
+      *dy = at[1] - y;
+    }
+  }
+  return found;
+}
+
+static void _draw_twice(cairo_t *cr, const float zoom_scale, const double alpha)
+{
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(3.0) / zoom_scale);
+  dt_draw_set_color_overlay(cr, FALSE, 0.8 * alpha);
+  cairo_stroke_preserve(cr);
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.5) / zoom_scale);
+  dt_draw_set_color_overlay(cr, TRUE, alpha);
+  cairo_stroke(cr);
+}
+
+static void _draw_light(cairo_t *cr,
+                        const dt_iop_relight3d_params_t *p,
+                        const int i,
+                        const gboolean selected,
+                        const _handle_t hovered,
+                        const float at[2],
+                        const float aim[2],
+                        const float *hangs,
+                        const float zoom_scale)
+{
+  const float radius = _handle_radius(zoom_scale);
+  const double alpha = (selected ? 1.0 : 0.6) * (p->enabled[i] ? 1.0 : 0.5);
+  const double dash = DT_PIXEL_APPLY_DPI(5.0) / zoom_scale;
+
+  if(_has_aim(p->type[i]))
+  {
+    cairo_set_dash(cr, &dash, 1, 0.0);
+    cairo_move_to(cr, at[0], at[1]);
+    cairo_line_to(cr, aim[0], aim[1]);
+    _draw_twice(cr, zoom_scale, alpha);
+    cairo_set_dash(cr, NULL, 0, 0.0);
+    cairo_arc(cr, aim[0], aim[1], radius * (hovered == HANDLE_AIM ? 0.9 : 0.6), 0.0, 2.0 * M_PI);
+    _draw_twice(cr, zoom_scale, alpha);
+  }
+
+  // from the surface to where the light really is
+  if(selected && hangs)
+  {
+    cairo_move_to(cr, at[0], at[1]);
+    cairo_line_to(cr, hangs[0], hangs[1]);
+    _draw_twice(cr, zoom_scale, alpha);
+    cairo_arc(cr, hangs[0], hangs[1], 0.3 * radius, 0.0, 2.0 * M_PI);
+    _draw_twice(cr, zoom_scale, alpha);
+  }
+
+  const GdkRGBA color = _display_color(p, i);
+  cairo_arc(cr, at[0], at[1], radius * (hovered == HANDLE_LIGHT ? 1.25 : 1.0), 0.0, 2.0 * M_PI);
+  cairo_set_source_rgba(cr, color.red, color.green, color.blue, alpha);
+  cairo_fill_preserve(cr);
+  _draw_twice(cr, zoom_scale, alpha);
+}
+
+void gui_post_expose(dt_iop_module_t *self,
+                     cairo_t *cr,
+                     const float width,
+                     const float height,
+                     const float pointerx,
+                     const float pointery,
+                     const float zoom_scale)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_iop_relight3d_params_t *p = self->params;
+  const int count = _count_lights(p);
+  if(!_shows_handles(self) || !count) return;
+
+  // per light: placed at, aimed at, hangs at
+  float points[6 * RELIGHT3D_LIGHTS];
+  gboolean visible[RELIGHT3D_LIGHTS];
+  for(int i = 0; i < count; i++)
+  {
+    float *const at = points + 6 * i;
+    at[0] = p->anchor_x[i];
+    at[1] = p->anchor_y[i];
+    at[2] = p->aim_x[i];
+    at[3] = p->aim_y[i];
+    const float position[3] = { p->position_x[i], p->position_y[i], p->position_z[i] };
+    // the distortions are not made for points far outside of the image
+    visible[i] = dt_geometry_project(p->ray, position, &at[4], &at[5])
+                 && at[4] > -0.5f && at[4] < 1.5f && at[5] > -0.5f && at[5] < 1.5f;
+    if(!visible[i]) at[4] = at[5] = 0.5f;
+  }
+  if(!_input_to_image(self, points, 3 * count)) return;
+  for(int n = 0; n < 3 * count; n++)
+  {
+    points[2 * n] *= width;
+    points[2 * n + 1] *= height;
+  }
+
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  // the selected one last, on top
+  for(int n = 1; n <= count; n++)
+  {
+    const int i = (g->current + n) % count;
+    if(!_has_place(p->type[i])) continue;
+    const float *const at = points + 6 * i;
+    _draw_light(cr, p, i, i == g->current, g->handle_light == i ? g->handle : HANDLE_NONE,
+                at, at + 2, visible[i] ? at + 4 : NULL, zoom_scale);
+  }
+}
+
+gboolean canvas_overlay_active(dt_iop_module_t *self)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  return g && (g->handle != HANDLE_NONE
+               || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->place))
+               || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->aim)));
+}
+
+int mouse_moved(dt_iop_module_t *self,
+                const float pzx,
+                const float pzy,
+                const double pressure,
+                const int which,
+                const float zoom_scale)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+
+  if(g->dragging)
+  {
+    float u, v;
+    if(_image_to_input(self, pzx + g->grab_x, pzy + g->grab_y, &u, &v)
+       && isfinite(u) && isfinite(v))
+    {
+      u = CLIP(u);
+      v = CLIP(v);
+      if(g->handle == HANDLE_LIGHT ? _place_light(self, g->handle_light, u, v)
+                                   : _aim_light(self, g->handle_light, u, v))
+      {
+        _update_lights(self);
+        dt_dev_add_history_item(self->dev, self, TRUE);
+      }
+    }
+    dt_control_queue_redraw_center();
+    return 1;
+  }
+
+  // a pressed button pans the image or belongs to someone else
+  if(darktable.control->button_down) return 0;
+
+  int light = 0;
+  float dx, dy;
+  const _handle_t handle = _find_handle(self, pzx, pzy, zoom_scale, &light, &dx, &dy);
+  if(handle != g->handle || light != g->handle_light)
+  {
+    if(handle != HANDLE_NONE) dt_control_change_cursor("move");
+    else if(g->handle != HANDLE_NONE) dt_control_change_cursor("default");
+    g->handle = handle;
+    g->handle_light = light;
+    dt_control_queue_redraw_center();
+  }
+  return 0;
+}
+
+int mouse_leave(dt_iop_module_t *self)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(!g->dragging && g->handle != HANDLE_NONE)
+  {
+    g->handle = HANDLE_NONE;
+    dt_control_queue_redraw_center();
+  }
+  return 0;
+}
+
 int button_pressed(dt_iop_module_t *self,
                    const float pzx,
                    const float pzy,
@@ -996,17 +1279,77 @@ int button_pressed(dt_iop_module_t *self,
                    const uint32_t state,
                    const float zoom_scale)
 {
-  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(which != GDK_BUTTON_PRIMARY) return 0;
+
   const gboolean place = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->place));
   const gboolean aim = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->aim));
-  if(which != GDK_BUTTON_PRIMARY || !(place || aim)) return 0;
+  if(place || aim)
+  {
+    float u, v;
+    if(_image_to_input(self, pzx, pzy, &u, &v)
+       && (place ? _place_light(self, g->current, u, v) : _aim_light(self, g->current, u, v)))
+      _lights_changed(self);
+    _stop_picking(self);
+    return 1;
+  }
 
-  float u, v;
-  if(_image_to_input(self, pzx, pzy, &u, &v)
-     && (place ? _place_light(self, g->current, u, v) : _aim_light(self, g->current, u, v)))
-    _lights_changed(self);
-  _stop_picking(self);
+  g->handle = _find_handle(self, pzx, pzy, zoom_scale, &g->handle_light,
+                           &g->grab_x, &g->grab_y);
+  if(g->handle == HANDLE_NONE) return 0;
+  // the light only moves with the pointer, so a click just selects it
+  g->dragging = TRUE;
+  if(g->current != g->handle_light)
+  {
+    g->current = g->handle_light;
+    _update_lights(self);
+  }
+  dt_control_queue_redraw_center();
   return 1;
+}
+
+int button_released(dt_iop_module_t *self,
+                    const float pzx,
+                    const float pzy,
+                    const int which,
+                    const uint32_t state,
+                    const float zoom_scale)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(!g->dragging || which != GDK_BUTTON_PRIMARY) return 0;
+  g->dragging = FALSE;
+  return 1;
+}
+
+int scrolled(dt_iop_module_t *self,
+             const float x,
+             const float y,
+             const int up,
+             const uint32_t state)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(g->handle != HANDLE_LIGHT || g->dragging || !dt_modifier_is(state, 0)) return 0;
+  if(g->current != g->handle_light)
+  {
+    g->current = g->handle_light;
+    _update_lights(self);
+  }
+  dt_bauhaus_slider_set(g->offset, g->light.offset[0] + (up ? 0.05f : -0.05f));
+  dt_control_queue_redraw_center();
+  return 1;
+}
+
+GSList *mouse_actions(dt_iop_module_t *self)
+{
+  GSList *lm = NULL;
+  lm = dt_mouse_action_create_format(lm, DT_MOUSE_ACTION_LEFT_DRAG, 0,
+                                     _("[%s on a light] move the light"), self->name());
+  lm = dt_mouse_action_create_format(lm, DT_MOUSE_ACTION_LEFT_DRAG, 0,
+                                     _("[%s on a ring] aim the light"), self->name());
+  lm = dt_mouse_action_create_format(lm, DT_MOUSE_ACTION_SCROLL, 0,
+                                     _("[%s on a light] change distance from surface"),
+                                     self->name());
+  return lm;
 }
 
 static float _default_intensity(const dt_iop_relight3d_type_t type)
@@ -1150,9 +1493,14 @@ static void _reset_view(dt_iop_module_t *self)
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
   if(!g) return;
-  if(!in) _stop_picking(self);
+  if(!in)
+  {
+    _stop_picking(self);
+    g->dragging = FALSE;
+    g->handle = HANDLE_NONE;
+  }
   if(g->view != VIEW_NONE)
     dt_dev_reprocess_center(self->dev, self->iop_order);
 }
@@ -1166,7 +1514,10 @@ void change_image(dt_iop_module_t *self)
 {
   _reset_view(self);
   dt_iop_relight3d_gui_data_t *g = self->gui_data;
-  if(g) g->current = 0;
+  if(!g) return;
+  g->current = 0;
+  g->dragging = FALSE;
+  g->handle = HANDLE_NONE;
 }
 
 void gui_update(dt_iop_module_t *self)

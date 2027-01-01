@@ -360,6 +360,21 @@ static inline void _surface_point(const dt_geometry_map_t *map,
   point[2] = -z;
 }
 
+// _surface_point() the other way round
+gboolean dt_geometry_project(const float ray[6],
+                             const float point[3],
+                             float *u,
+                             float *v)
+{
+  const float z = -point[2];
+  const float det = ray[0] * ray[4] - ray[1] * ray[3];
+  if(!(z > 1e-3f) || fabsf(det) < 1e-12f) return FALSE;
+  const float x = point[0] / z - ray[2], y = point[1] / z - ray[5];
+  *u = (ray[4] * x - ray[1] * y) / det;
+  *v = (ray[0] * y - ray[3] * x) / det;
+  return TRUE;
+}
+
 gboolean dt_geometry_map_surface(const dt_geometry_map_t *map,
                                  const float ray[6],
                                  const float u,
