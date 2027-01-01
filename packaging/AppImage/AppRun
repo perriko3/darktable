@@ -38,4 +38,32 @@ else
   EXECFILE="$HERE/usr/bin/darktable"
 fi
 
+# This version has modules that official darktable does not know, so keep its
+# library and settings apart from those of a darktable that is installed. A
+# --configdir or --cachedir given by the user comes later and wins.
+DIRS=(--configdir "${XDG_CONFIG_HOME:-$HOME/.config}/darktable-relight"
+      --cachedir "${XDG_CACHE_HOME:-$HOME/.cache}/darktable-relight")
+
+case "$(basename "$EXECFILE")" in
+  darktable)
+    set -- "${DIRS[@]}" "$@"
+    ;;
+  darktable-cli|darktable-generate-cache)
+    # these hand over what follows --core
+    ARGS=()
+    CORE=
+    for ARG in "$@" ; do
+      ARGS+=("$ARG")
+      if [[ -z $CORE ]] && [[ "$ARG" == "--core" ]] ; then
+        ARGS+=("${DIRS[@]}")
+        CORE=1
+      fi
+    done
+    if [[ -z $CORE ]] && [[ $# -gt 0 ]] ; then
+      ARGS+=(--core "${DIRS[@]}")
+    fi
+    set -- "${ARGS[@]}"
+    ;;
+esac
+
 exec "$EXECFILE" "$@"
