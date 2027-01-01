@@ -78,6 +78,7 @@ build/lib/darktable/plugins/introspection_rawdenoise.c
 build/lib/darktable/plugins/introspection_rawoverexposed.c
 build/lib/darktable/plugins/introspection_rawprepare.c
 build/lib/darktable/plugins/introspection_relight.c
+build/lib/darktable/plugins/introspection_relight3d.c
 build/lib/darktable/plugins/introspection_retouch.c
 build/lib/darktable/plugins/introspection_rgbcurve.c
 build/lib/darktable/plugins/introspection_rgblevels.c
@@ -106,6 +107,7 @@ data/org.darktable.darktable.desktop.in
 src/bauhaus/bauhaus.c
 src/chart/main.c
 src/cli/main.c
+src/common/ai/geometry.c
 src/common/ai/restore.c
 src/common/ai/restore_raw_bayer.c
 src/common/ai/restore_raw_linear.c
@@ -359,6 +361,7 @@ src/iop/rawdenoise.c
 src/iop/rawoverexposed.c
 src/iop/rawprepare.c
 src/iop/relight.c
+src/iop/relight3d.c
 src/iop/retouch.c
 src/iop/rgbcurve.c
 src/iop/rgblevels.c

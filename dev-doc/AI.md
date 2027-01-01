@@ -17,6 +17,7 @@ src/ai/                          ONNX Runtime backend (darktable_ai static lib)
 
 src/common/ai/                   higher-level AI modules (compiled in lib_darktable)
   segmentation.c/.h                SAM/SegNext interactive masking
+  geometry.c/.h                    depth and normals of a whole image
   restore.c/.h                     generic env/ctx lifecycle + model loaders
   restore_common.h                 private struct defs shared by restore_*
   restore_rgb.c/.h                 RGB-path denoise + upscale (tiled inference,
@@ -274,7 +275,7 @@ Each model directory must contain a `config.json`:
 | `id` | yes | -- | unique identifier |
 | `name` | yes | -- | display name shown in UI |
 | `description` | no | `""` | short description |
-| `task` | no | `"general"` | task type: `"denoise"`, `"upscale"`, `"mask"`, `"depth"` |
+| `task` | no | `"general"` | task type: `"denoise"`, `"upscale"`, `"mask"`, `"depth"`, `"geometry"` |
 | `backend` | no | `"onnx"` | backend type (only `"onnx"` supported) |
 | `arch` | no | `""` | model architecture (e.g. `"sam2"`, `"segnext"`) |
 | `num_inputs` | no | `1` | number of model inputs |
@@ -284,7 +285,7 @@ Each model directory must contain a `config.json`:
 Pattern: `<task>-<model>[-<size>]`
 
 - use lowercase, hyphen-separated
-- first component is the task type (`denoise`, `mask`, `upscale`, `depth`)
+- first component is the task type (`denoise`, `mask`, `upscale`, `depth`, `geometry`)
 - for masks, second component is the subtask (`object`)
 - append size suffix when multiple sizes exist (`small`, `base`, `large`)
 
@@ -489,6 +490,7 @@ dt_your_task_free(ctx);
 | Raw Denoise (Linear) | `"rawdenoise"` | `src/common/ai/restore_raw_linear.h` | `src/libs/neural_restore.c` |
 | Denoise | `"denoise"` | `src/common/ai/restore_rgb.h` | `src/libs/neural_restore.c` |
 | Upscale | `"upscale"` | `src/common/ai/restore_rgb.h` | `src/libs/neural_restore.c` |
+| Geometry | `"geometry"` | `src/common/ai/geometry.h` | `src/iop/relight3d.c` |
 
 For model requirements, I/O specifications, tiling strategies, color
 space conventions, ONNX export instructions, and config.json examples

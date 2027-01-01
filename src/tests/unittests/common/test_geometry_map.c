@@ -1,0 +1,218 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/*
+ * Tests of common/geometry_map.c on scenes whose camera is known.
+ */
+
+#include <math.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <cmocka.h>
+
+#include "common/darktable.h"
+#include "common/geometry_map.h"
+
+#define W 192
+#define H 128
+
+typedef struct scene_t
+{
+  float points[3 * W * H];
+  float normal[3 * W * H];
+  float mask[W * H];
+  float depth[W * H]; // what the camera is really away from the surface
+} scene_t;
+
+// a ball in front of a slanted floor under a sky, seen by a camera with
+// focal lengths fx and fy, the way a model reports it: depth is off by shift
+static void _make_scene(scene_t *s, const float fx, const float fy, const float shift)
+{
+  for(int y = 0; y < H; y++)
+    for(int x = 0; x < W; x++)
+    {
+      const size_t k = (size_t)y * W + x;
+      const float rx = ((x + 0.5f) / W - 0.5f) / fx;
+      const float ry = ((y + 0.5f) / H - 0.5f) / fy;
+      float z = 0.0f, n[3] = { 0.0f, 0.0f, 0.0f };
+
+      // floor: 0.8 below the camera, y points down
+      if(ry > 0.05f)
+      {
+        z = 0.8f / ry;
+        n[1] = -1.0f;
+      }
+      // ball of radius 0.5 at (0.2, 0.3, 3)
+      const float a = rx * rx + ry * ry + 1.0f;
+      const float b = 0.2f * rx + 0.3f * ry + 3.0f;
+      const float c = 0.04f + 0.09f + 9.0f - 0.25f;
+      const float disc = b * b - a * c;
+      if(disc > 0.0f)
+      {
+        z = (b - sqrtf(disc)) / a;
+        n[0] = (z * rx - 0.2f) / 0.5f;
+        n[1] = (z * ry - 0.3f) / 0.5f;
+        n[2] = (z - 3.0f) / 0.5f;
+      }
+      s->mask[k] = z > 0.0f ? 0.99f : 0.01f;
+      s->depth[k] = z;
+      s->points[3 * k] = z * rx;
+      s->points[3 * k + 1] = z * ry;
+      s->points[3 * k + 2] = z - shift;
+      memcpy(s->normal + 3 * k, n, sizeof(n));
+    }
+}
+
+static void test_recovers_camera(void **state)
+{
+  scene_t *s = malloc(sizeof(scene_t));
+  const float cameras[][3] = { { 0.6f, 0.9f, 0.0f },
+                               { 1.4f, 2.1f, 0.7f },
+                               { 0.5f, 0.75f, -0.8f } };
+  for(size_t i = 0; i < sizeof(cameras) / sizeof(cameras[0]); i++)
+  {
+    _make_scene(s, cameras[i][0], cameras[i][1], cameras[i][2]);
+    float focal = 0.0f, shift = 0.0f, fx = 0.0f, fy = 0.0f;
+    assert_true(dt_geometry_solve_focal_shift(s->points, s->mask, W, H, &focal, &shift));
+    assert_true(fabsf(shift - cameras[i][2]) < 1e-3f);
+
+    dt_geometry_map_t *map =
+      dt_geometry_map_from_model(s->points, s->normal, s->mask, W, H, &fx, &fy);
+    assert_non_null(map);
+    assert_true(fabsf(fx / cameras[i][0] - 1.0f) < 1e-3f);
+    assert_true(fabsf(fy / cameras[i][1] - 1.0f) < 1e-3f);
+
+    // depth keeps its proportions, and normals now face the viewer, y up
+    float scale = 0.0f;
+    for(size_t k = 0; k < W * H; k++)
+    {
+      assert_int_equal(map->depth[k] > 0.0f, s->depth[k] > 0.0f);
+      if(s->depth[k] <= 0.0f) continue;
+      if(scale == 0.0f) scale = map->depth[k] / s->depth[k];
+      assert_true(fabsf(map->depth[k] / (scale * s->depth[k]) - 1.0f) < 2e-3f);
+      assert_true(fabsf(map->normal[3 * k + 1] + s->normal[3 * k + 1]) < 1e-3f);
+      assert_true(fabsf(map->normal[3 * k + 2] + s->normal[3 * k + 2]) < 1e-3f);
+    }
+    dt_geometry_map_unref(map);
+  }
+  free(s);
+}
+
+static void test_rejects_empty_scene(void **state)
+{
+  scene_t *s = malloc(sizeof(scene_t));
+  _make_scene(s, 0.6f, 0.9f, 0.0f);
+  memset(s->mask, 0, sizeof(s->mask));
+  float fx = 0.0f, fy = 0.0f;
+  assert_null(dt_geometry_map_from_model(s->points, s->normal, s->mask, W, H, &fx, &fy));
+  free(s);
+}
+
+static void test_storage_round_trip(void **state)
+{
+  scene_t *s = malloc(sizeof(scene_t));
+  _make_scene(s, 0.6f, 0.9f, 0.3f);
+  float fx = 0.0f, fy = 0.0f, lo = 0.0f, hi = 0.0f;
+  dt_geometry_map_t *map =
+    dt_geometry_map_from_model(s->points, s->normal, s->mask, W, H, &fx, &fy);
+  assert_non_null(map);
+  // a surface facing away has to survive too
+  map->normal[0] = 0.6f;
+  map->normal[1] = 0.0f;
+  map->normal[2] = -0.8f;
+
+  float *plane = dt_geometry_map_encode(map, &lo, &hi);
+  assert_non_null(plane);
+  // what 16-bit storage does to it
+  for(size_t k = 0; k < 3 * W * H; k++)
+  {
+    assert_true(plane[k] >= 0.0f && plane[k] <= 1.0f);
+    plane[k] = (uint16_t)(plane[k] * 65535.0f + 0.5f) / 65535.0f;
+  }
+  dt_geometry_map_t *back = dt_geometry_map_decode(plane, W, 3 * H, lo, hi);
+  assert_non_null(back);
+  assert_int_equal(back->width, W);
+  assert_int_equal(back->height, H);
+  for(size_t k = 0; k < W * H; k++)
+  {
+    if(map->depth[k] > 0.0f)
+      assert_true(fabsf(back->depth[k] / map->depth[k] - 1.0f) < 1e-3f);
+    else
+      assert_true(back->depth[k] == 0.0f);
+    for(int c = 0; c < 3; c++)
+      assert_true(fabsf(back->normal[3 * k + c] - map->normal[3 * k + c]) < 1e-3f);
+  }
+  assert_null(dt_geometry_map_decode(plane, W, 3 * H + 1, lo, hi));
+  dt_free_align(plane);
+  dt_geometry_map_unref(back);
+  dt_geometry_map_unref(map);
+  free(s);
+}
+
+static void test_resample_turns(void **state)
+{
+  dt_geometry_map_t *map = dt_geometry_map_new(W, H);
+  assert_non_null(map);
+  for(int y = 0; y < H; y++)
+    for(int x = 0; x < W; x++)
+    {
+      const size_t k = (size_t)y * W + x;
+      map->depth[k] = 1.0f + k;
+      for(int c = 0; c < 3; c++) map->normal[3 * k + c] = c;
+    }
+  // a quarter turn: x runs down the source, y from its right edge
+  const float turn[6] = { 0.0f, -1.0f, W - 1.0f, 1.0f, 0.0f, 0.0f };
+  dt_geometry_map_t *turned = dt_geometry_map_resample(map, H, W, turn);
+  assert_non_null(turned);
+  for(int y = 0; y < W; y++)
+    for(int x = 0; x < H; x++)
+      assert_true(turned->depth[(size_t)y * H + x]
+                  == map->depth[(size_t)x * W + W - 1 - y]);
+
+  // beyond the source there is no surface
+  const float away[6] = { 1.0f, 0.0f, 2.0f * W, 0.0f, 1.0f, 0.0f };
+  dt_geometry_map_t *none = dt_geometry_map_resample(map, W, H, away);
+  assert_non_null(none);
+  for(size_t k = 0; k < W * H; k++) assert_true(none->depth[k] == 0.0f);
+
+  dt_geometry_map_unref(none);
+  dt_geometry_map_unref(turned);
+  dt_geometry_map_unref(map);
+}
+
+int main(int argc, char *argv[])
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(test_recovers_camera),
+    cmocka_unit_test(test_rejects_empty_scene),
+    cmocka_unit_test(test_storage_round_trip),
+    cmocka_unit_test(test_resample_turns),
+  };
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

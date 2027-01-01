@@ -118,6 +118,7 @@ add_iop(colormapping "colormapping.c")
 add_iop(channelmixer "channelmixer.c")
 add_iop(graduatednd "graduatednd.c")
 add_iop(relight "relight.c")
+add_iop(relight3d "relight3d.c" DEFAULT_VISIBLE)
 add_iop(zonesystem "zonesystem.c")
 
 # Many demosaicers decide by comparing nearly equal floats.

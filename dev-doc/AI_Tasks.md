@@ -450,3 +450,68 @@ upscale-bsrgan/
   model_x2.onnx
   model_x4.onnx
 ```
+
+---
+
+## Geometry
+
+Depth and surface normals of a photo, estimated once and kept with it.
+
+**Task key**: `"geometry"`
+**API**: `src/common/ai/geometry.h` (`dt_ai_geometry_analyze`), `src/common/geometry_map.h` (recovery, storage)
+**Consumer**: `src/iop/relight3d.c`
+
+### How It Works
+
+1. The whole frame is rendered from the stored history in sRGB, without
+   crop, perspective, lens correction or decorations, so the result does
+   not depend on them.
+2. It is reduced to about 3600 patches of 16 x 16 pixels, in as many rows
+   and columns as fit the aspect ratio, and the model runs once. There is
+   no tiling: the model has to see the whole scene.
+3. The focal length and the depth offset are solved from the points, as
+   MoGe does outside its network.
+4. Depth and normals are turned to the orientation of the pipe input and
+   written to the `.dtdata` sidecar. The depth range and the camera rays go
+   into the params of the module.
+
+The configured provider is tried first, then the CPU. The analysis runs in
+a background job, never in a pipe: pipes only read the sidecar, so export
+uses the same data as the darkroom.
+
+### Model Requirements
+
+| Tensor | Shape | Type | Description |
+|--------|-------|------|-------------|
+| Input 0 | `[1, 3, H, W]` | float32 | sRGB image in [0,1], NCHW layout |
+| Output 0 | `[1, H, W, 3]` | float32 | points: x right, y down, z forward, z up to an offset |
+| Output 1 | `[1, H, W, 3]` | float32 | normals, same axes |
+| Output 2 | `[1, H, W]` | float32 | probability that a pixel has a surface |
+| Output 3 | `[1]` | float32 | metric scale, not used |
+
+H and W have to be dynamic.
+
+### Storage
+
+One gray 16-bit plane of W x 3H: logarithmic depth, where 0 means no
+surface, then the two components of the octahedral normal.
+
+### config.json Example
+
+```json
+{
+  "id": "moge3-vitl-normal",
+  "name": "MoGe-3 ViT-L (no refiner)",
+  "description": "points, normals, mask",
+  "task": "geometry",
+  "backend": "onnx"
+}
+```
+
+### Directory Layout
+
+```
+moge3-vitl-normal/
+  config.json
+  model.onnx
+```

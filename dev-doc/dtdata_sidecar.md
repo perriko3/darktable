@@ -1,7 +1,7 @@
 # The .dtdata sidecar
 
 Per-pixel data that belongs to an edit but does not fit an XMP: raster
-masks today, depth maps and painted layers later. Design discussion:
+masks and depth maps today, painted layers later. Design discussion:
 https://github.com/darktable-org/darktable/issues/22226
 
 ## File
@@ -13,7 +13,7 @@ stored rather than deflated, since PNGs are compressed already:
 ```
 version                 "1"
 mask-<sha1>.png         8-bit gray, an alpha mask
-depth-<sha1>.png        16-bit gray
+depth-<sha1>.png        16-bit gray, depth and normals (geometry_map.h)
 brush-<sha1>.png        8-bit gray
 patch-<sha1>.png        pixels
 ```
@@ -100,7 +100,7 @@ registers a scanner from `init_global()`, "given a params blob and its
 version, which entry does it reference", together with the entry kinds it
 writes. The sweep only removes entries of a registered kind, so a build
 that lacks the producer of some kind leaves those entries alone.
-`rasterfile` registers for the `mask` kind.
+`rasterfile` registers for the `mask` kind, `relight3d` for `depth`.
 
 A scanner returning -1 cancels the sweep for that image, but that only
 covers rows that reach the sweep unchanged. Known limitation: history

@@ -127,6 +127,7 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {31.0f }, "equalizer", 0},
   { {32.0f }, "vibrance", 0},
   { {32.5f }, "colorharmonizer", 0},
+  { {32.7f }, "relight3d", 0},
   { {33.0f }, "colorbalance", 0},
   { {33.2f }, "colorequal", 0},
   { {33.5f }, "colorbalancergb", 0},
@@ -253,6 +254,7 @@ const dt_iop_order_entry_t v30_order[] = {
                                   //    very good in scene-referred workflow
   { {40.0f }, "basicadj", 0},        // module mixing view/model/control at once, usage should be discouraged
   { {40.5f }, "colorharmonizer", 0}, // nudges hues towards a set of target nodes
+  { {40.7f }, "relight3d", 0},       // light added to the scene, before any grading
   { {41.0f }, "colorbalance", 0},    // scene-referred color manipulation
   { {41.2f }, "colorequal", 0},
   { {41.5f }, "colorbalancergb", 0},    // scene-referred color manipulation
@@ -376,6 +378,7 @@ const dt_iop_order_entry_t v50_order[] = {
                                   //    very good in scene-referred workflow
   { {40.0f }, "basicadj", 0},        // module mixing view/model/control at once, usage should be discouraged
   { {40.5f }, "colorharmonizer", 0}, // nudges hues towards a set of target nodes
+  { {40.7f }, "relight3d", 0},       // light added to the scene, before any grading
   { {41.0f }, "colorbalance", 0},    // scene-referred color manipulation
   { {41.2f }, "colorequal", 0},
   { {41.5f }, "colorbalancergb", 0},    // scene-referred color manipulation
@@ -499,6 +502,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
                                     //    good in scene-referred workflow
   { { 40.0f }, "basicadj", 0 },        // module mixing view/model/control at once, usage should be discouraged
   { { 40.5f }, "colorharmonizer", 0 }, // nudges hues towards a set of target nodes
+  { { 40.7f }, "relight3d", 0 },       // light added to the scene, before any grading
   { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
   { { 41.2f }, "colorequal", 0 },
   { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
@@ -625,6 +629,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
                                     //    good in scene-referred workflow
   { { 40.0f }, "basicadj", 0 },        // module mixing view/model/control at once, usage should be discouraged
   { { 40.5f }, "colorharmonizer", 0 }, // nudges hues towards a set of target nodes
+  { { 40.7f }, "relight3d", 0 },       // light added to the scene, before any grading
   { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
   { { 41.2f }, "colorequal", 0 },
   { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
@@ -767,6 +772,7 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   _insert_before_after(iop_order_list, "highlights", "rasterfile", TRUE);
   _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
   _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
+  _insert_before_after(iop_order_list, "colorbalance", "relight3d", TRUE);
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)

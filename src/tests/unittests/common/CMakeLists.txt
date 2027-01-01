@@ -39,6 +39,11 @@ add_cmocka_test(test_dtdata
                 SOURCES test_dtdata.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
+# depth and normals from a model's output, and their storage
+add_cmocka_test(test_geometry_map
+                SOURCES test_geometry_map.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
 add_cmocka_test(test_display_to_8bit
                 SOURCES test_display_to_8bit.c
                 LINK_LIBRARIES lib_darktable cmocka)

@@ -53,6 +53,7 @@ FILE(GLOB SOURCE_FILES
   "common/film.c"
   "common/filter.c"
   "common/gaussian.c"
+  "common/geometry_map.c"
   "common/gimp.c"
   "common/gpx.c"
   "common/grouping.c"
@@ -585,6 +586,7 @@ if(USE_AI)
 
   FILE(GLOB SOURCE_FILES_AI
     "common/ai_models.c"
+    "common/ai/geometry.c"
     "common/ai/segmentation.c"
     "common/ai/restore.c"
     "common/ai/restore_rgb.c"
