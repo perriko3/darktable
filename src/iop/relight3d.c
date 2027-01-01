@@ -206,7 +206,8 @@ int default_group()
 int flags()
 {
   // the geometry is that of one photo, so copying it to another is useless
-  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_ALLOW_TILING
+         | IOP_FLAGS_SUPPORTS_BLENDING;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
