@@ -66,10 +66,22 @@ cd darktable
 ## Model
 
 No model is included. The modules were made and tested with
-[MoGe-3](https://github.com/microsoft/MoGe) ViT-L without its refiner,
-exported to ONNX. Check the license of its weights before you use them, as it
-does not allow commercial use. The inputs, outputs and folder layout that
-darktable expects are in [dev-doc/AI_Tasks.md](dev-doc/AI_Tasks.md).
+[MoGe-3](https://github.com/microsoft/MoGe) ViT-L without its refiner. Check
+the license of its weights before you use them, as it does not allow
+commercial use.
+
+[tools/ai/export_moge3.py](tools/ai/export_moge3.py) converts it. Run it in a
+Python environment with MoGe installed as its README says, plus `onnx` and
+`onnxruntime` (used here: Python 3.11, torch 2.6.0, onnx 1.17.0 and
+onnxruntime 1.21.0). It downloads the weights from Hugging Face, and any photo
+will do to check the result:
+
+```bash
+python tools/ai/export_moge3.py photo.jpg --out /path/to/models/moge3-vitl-normal
+```
+
+The inputs, outputs and folder layout that darktable expects are in
+[dev-doc/AI_Tasks.md](dev-doc/AI_Tasks.md).
 
 Start darktable with AI on and the folder that holds the model folder:
 
