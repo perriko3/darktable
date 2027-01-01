@@ -15,6 +15,8 @@ It adds two modules:
 Both work from a depth map of the photo that an AI model estimates once and
 that is stored beside it in a `.dtdata` file.
 
+[GUIDE.md](GUIDE.md) explains how to use them and what each option does.
+
 ## Examples
 
 What the AI model finds in a photo: the photo, the direction of its surfaces,
