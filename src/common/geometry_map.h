@@ -79,6 +79,49 @@ dt_geometry_map_t *dt_geometry_map_decode(const float *const plane,
                                           const float log_near,
                                           const float log_far);
 
+/** the point and normal of the surface nearest to (u, v), a position relative
+    to the size of the map. ray is that of dt_ai_geometry_t. FALSE when the
+    map has no surface at all */
+gboolean dt_geometry_map_surface(const dt_geometry_map_t *map,
+                                 const float ray[6],
+                                 const float u,
+                                 const float v,
+                                 float point[3],
+                                 float normal[3]);
+
+/* a point light. vectors are in the space of the map: x right, y up, z towards
+   the viewer, the camera in the origin and the median depth 1 */
+typedef struct dt_geometry_light_t
+{
+  float color[3];    // linear, times the intensity
+  float position[3];
+  float falloff;     // of 1 / (1 + falloff * distance^2)
+  float wrap;        // 0 is Lambert, 1 lights up to the far side
+} dt_geometry_light_t;
+
+/* what lights do to an image: pixel * gain + specular, 4 floats per pixel of
+   the map each. where there is no surface the gain is 1 and specular 0.
+   immutable once built and shared by reference */
+typedef struct dt_geometry_shading_t
+{
+  int width, height;
+  float *gain;
+  float *specular;
+} dt_geometry_shading_t;
+
+/** light the surfaces of map. original is how much of the light in the photo
+    stays, specular the strength of highlights, and exposure a factor for the
+    result. NULL when out of memory */
+dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
+                                         const float ray[6],
+                                         const dt_geometry_light_t *lights,
+                                         const int count,
+                                         const float original,
+                                         const float specular,
+                                         const float exposure);
+dt_geometry_shading_t *dt_geometry_shading_ref(dt_geometry_shading_t *shading);
+void dt_geometry_shading_unref(dt_geometry_shading_t *shading);
+
 G_END_DECLS
 
 // clang-format off

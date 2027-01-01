@@ -200,6 +200,90 @@ static void test_resample_turns(void **state)
   dt_geometry_map_unref(map);
 }
 
+// a wall facing the camera at depth 2, seen with a focal length of 1
+static const float wall_ray[6] = { 1.0f, 0.0f, -0.5f, 0.0f, -1.0f, 0.5f };
+
+static dt_geometry_map_t *_make_wall(void)
+{
+  dt_geometry_map_t *map = dt_geometry_map_new(W, H);
+  assert_non_null(map);
+  for(size_t k = 0; k < W * H; k++)
+  {
+    // the top row is sky
+    map->depth[k] = k < W ? 0.0f : 2.0f;
+    map->normal[3 * k] = map->normal[3 * k + 1] = 0.0f;
+    map->normal[3 * k + 2] = 1.0f;
+  }
+  return map;
+}
+
+static void test_surface(void **state)
+{
+  dt_geometry_map_t *map = _make_wall();
+  float point[3], normal[3];
+  assert_true(dt_geometry_map_surface(map, wall_ray, 0.75f, 0.25f, point, normal));
+  assert_true(fabsf(point[0] - 0.5f) < 1e-5f);
+  assert_true(fabsf(point[1] - 0.5f) < 1e-5f);
+  assert_true(point[2] == -2.0f && normal[2] == 1.0f);
+
+  // in the sky it is the nearest surface
+  assert_true(dt_geometry_map_surface(map, wall_ray, 0.5f, 0.0f, point, normal));
+  assert_true(fabsf(point[1] - 2.0f * (0.5f - 1.0f / H)) < 1e-5f);
+
+  memset(map->depth, 0, sizeof(float) * W * H);
+  assert_false(dt_geometry_map_surface(map, wall_ray, 0.5f, 0.5f, point, normal));
+  dt_geometry_map_unref(map);
+}
+
+static void test_shade_point_light(void **state)
+{
+  dt_geometry_map_t *map = _make_wall();
+  const size_t center = (size_t)(H / 2) * W + W / 2;
+  const size_t side = center + W / 4; // 0.5 to the right
+
+  // 1 in front of the center of the wall
+  dt_geometry_light_t light = { .color = { 1.0f, 2.0f, 0.0f },
+                                .position = { 0.0f, 0.0f, -1.0f },
+                                .falloff = 0.5f };
+  dt_geometry_shading_t *s =
+    dt_geometry_shade(map, wall_ray, &light, 1, 0.25f, 0.1f, 2.0f);
+  assert_non_null(s);
+  // attenuation is 1 / 1.5 and the wall faces the light and the camera
+  assert_true(fabsf(s->gain[4 * center] - 2.0f * (0.25f + 1.0f / 1.5f)) < 1e-4f);
+  assert_true(fabsf(s->gain[4 * center + 1] - 2.0f * (0.25f + 2.0f / 1.5f)) < 1e-4f);
+  assert_true(fabsf(s->gain[4 * center + 2] - 2.0f * 0.25f) < 1e-4f);
+  assert_true(fabsf(s->specular[4 * center] - 2.0f * 0.1f / 1.5f) < 1e-4f);
+  // to the side by Lambert, at a squared distance of 1.25
+  const float lambert = 1.0f / sqrtf(1.25f) / (1.0f + 0.5f * 1.25f);
+  assert_true(fabsf(s->gain[4 * side] - 2.0f * (0.25f + lambert)) < 1e-4f);
+  assert_true(s->specular[4 * side] < s->specular[4 * center]);
+  // the sky stays as it is
+  for(int c = 0; c < 4; c++)
+    assert_true(s->gain[c] == 1.0f && s->specular[c] == 0.0f);
+  dt_geometry_shading_unref(s);
+
+  // from behind nothing arrives, unless the light wraps around
+  light.position[2] = -3.0f;
+  s = dt_geometry_shade(map, wall_ray, &light, 1, 0.0f, 1.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(s->gain[4 * center] == 0.0f && s->specular[4 * center] == 0.0f);
+  dt_geometry_shading_unref(s);
+  light.position[0] = 2.0f;
+  light.wrap = 1.0f;
+  s = dt_geometry_shade(map, wall_ray, &light, 1, 0.0f, 1.0f, 1.0f);
+  assert_non_null(s);
+  assert_true(s->gain[4 * center] > 0.0f && s->specular[4 * center] == 0.0f);
+  dt_geometry_shading_unref(s);
+
+  // without a light and with all of the original, nothing changes
+  s = dt_geometry_shade(map, wall_ray, NULL, 0, 1.0f, 1.0f, 1.0f);
+  assert_non_null(s);
+  for(size_t k = 0; k < 4 * W * H; k++)
+    if(k % 4 != 3) assert_true(s->gain[k] == 1.0f && s->specular[k] == 0.0f);
+  dt_geometry_shading_unref(s);
+  dt_geometry_map_unref(map);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -207,6 +291,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_rejects_empty_scene),
     cmocka_unit_test(test_storage_round_trip),
     cmocka_unit_test(test_resample_turns),
+    cmocka_unit_test(test_surface),
+    cmocka_unit_test(test_shade_point_light),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

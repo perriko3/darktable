@@ -21,15 +21,21 @@
 #endif
 
 #include "bauhaus/bauhaus.h"
+#include "common/colorspaces_inline_conversions.h"
 #include "common/dtdata.h"
 #include "common/geometry_map.h"
 #include "common/imagebuf.h"
+#include "common/iop_profile.h"
 #include "common/math.h"
+#include "common/opencl.h"
 #include "control/control.h"
 #include "control/jobs.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/masks.h"
+#include "develop/tiling.h"
+#include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 #include "views/view.h"
@@ -77,6 +83,7 @@ typedef struct dt_iop_relight3d_params_t
   // dt_geometry_map_t, anchors relative to the size of the pipe input
   dt_iop_relight3d_type_t type[RELIGHT3D_LIGHTS]; // $DEFAULT: DT_RELIGHT3D_NONE $DESCRIPTION: "type"
   gboolean enabled[RELIGHT3D_LIGHTS];  // $DEFAULT: TRUE $DESCRIPTION: "enabled"
+  // linear, with Rec709 primaries
   float red[RELIGHT3D_LIGHTS];         // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 1.0 $DESCRIPTION: "red"
   float green[RELIGHT3D_LIGHTS];       // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 1.0 $DESCRIPTION: "green"
   float blue[RELIGHT3D_LIGHTS];        // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 1.0 $DESCRIPTION: "blue"
@@ -92,9 +99,9 @@ typedef struct dt_iop_relight3d_params_t
   float anchor_y[RELIGHT3D_LIGHTS];    // $DEFAULT: 0.5
   float aim_x[RELIGHT3D_LIGHTS];       // $DEFAULT: 0.5
   float aim_y[RELIGHT3D_LIGHTS];       // $DEFAULT: 0.5
-  float position_x[RELIGHT3D_LIGHTS];  // $DEFAULT: 0.0
-  float position_y[RELIGHT3D_LIGHTS];  // $DEFAULT: 0.0
-  float position_z[RELIGHT3D_LIGHTS];  // $DEFAULT: 0.0
+  float position_x[RELIGHT3D_LIGHTS];  // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "horizontal position"
+  float position_y[RELIGHT3D_LIGHTS];  // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "vertical position"
+  float position_z[RELIGHT3D_LIGHTS];  // $MIN: -100.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "position in depth"
   float target_x[RELIGHT3D_LIGHTS];    // $DEFAULT: 0.0
   float target_y[RELIGHT3D_LIGHTS];    // $DEFAULT: 0.0
   float target_z[RELIGHT3D_LIGHTS];    // $DEFAULT: -1.0
@@ -116,15 +123,29 @@ typedef struct dt_iop_relight3d_gui_data_t
   GtkWidget *analyze;
   GtkWidget *view_mode;
   _view_t view;   // also read by the pipes, under the gui lock
+
+  // the controls of light 0
+  GtkWidget *place;
+  GtkWidget *controls;
+  GtkWidget *color;
+  GtkWidget *offset;
+  GtkWidget *position[3];
 } dt_iop_relight3d_gui_data_t;
 
-// the decoded geometry, shared by all pipes of this instance
+typedef struct dt_iop_relight3d_global_data_t
+{
+  int kernel_apply;
+} dt_iop_relight3d_global_data_t;
+
+// the decoded geometry and how it is lit, shared by all pipes of this instance
 typedef struct _cache_t
 {
   dt_pthread_mutex_t lock;
   dt_hash_t hash;
   dt_geometry_map_t *map; // NULL with a valid hash: reading it failed
   guint generation;       // of the sidecars when it failed
+  dt_hash_t shading_hash;
+  dt_geometry_shading_t *shading;
 } _cache_t;
 
 const char *name()
@@ -155,7 +176,7 @@ int default_group()
 int flags()
 {
   // the geometry is that of one photo, so copying it to another is useless
-  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY;
+  return IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_ALLOW_TILING;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -163,6 +184,14 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
                                             dt_dev_pixelpipe_iop_t *piece)
 {
   return IOP_CS_RGB;
+}
+
+static dt_hash_t _map_hash(const dt_iop_relight3d_params_t *p, const dt_imgid_t imgid)
+{
+  dt_hash_t hash = dt_hash(DT_INITHASH, p->entry, sizeof(p->entry));
+  hash = dt_hash(hash, &p->log_near, sizeof(p->log_near));
+  hash = dt_hash(hash, &p->log_far, sizeof(p->log_far));
+  return dt_hash(hash, &imgid, sizeof(imgid));
 }
 
 // the geometry p refers to for an image, NULL if it is missing. the caller
@@ -173,11 +202,7 @@ static dt_geometry_map_t *_get_map(dt_iop_module_t *self,
 {
   if(!p->entry[0]) return NULL;
 
-  dt_hash_t hash = dt_hash(DT_INITHASH, p->entry, sizeof(p->entry));
-  hash = dt_hash(hash, &p->log_near, sizeof(p->log_near));
-  hash = dt_hash(hash, &p->log_far, sizeof(p->log_far));
-  hash = dt_hash(hash, &imgid, sizeof(imgid));
-
+  const dt_hash_t hash = _map_hash(p, imgid);
   _cache_t *cache = self->data;
   dt_pthread_mutex_lock(&cache->lock);
   const guint generation = dt_dtdata_generation();
@@ -199,13 +224,87 @@ static dt_geometry_map_t *_get_map(dt_iop_module_t *self,
   return map;
 }
 
-// where the pixels of roi sit in the pipe input, relative to its size: two
-// floats per point of a grid with cells of *step pixels, *gw points wide
+// the lights that are on, in the color space of the pipe
+static int _get_lights(dt_iop_module_t *self,
+                       const dt_dev_pixelpipe_iop_t *piece,
+                       dt_geometry_light_t lights[RELIGHT3D_LIGHTS])
+{
+  const dt_iop_relight3d_data_t *d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const profile =
+    dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+
+  int count = 0;
+  for(int i = 0; i < RELIGHT3D_LIGHTS; i++)
+  {
+    if(d->type[i] != DT_RELIGHT3D_POINT || !d->enabled[i] || d->intensity[i] <= 0.0f)
+      continue;
+    dt_aligned_pixel_t color = { d->red[i], d->green[i], d->blue[i], 0.0f };
+    if(profile)
+    {
+      dt_aligned_pixel_t XYZ;
+      dt_Rec709_to_XYZ_D50(color, XYZ);
+      dt_apply_transposed_color_matrix(XYZ, profile->matrix_out_transposed, color);
+    }
+    // a light cannot take light away, whatever the gamut
+    dt_geometry_light_t *light = &lights[count++];
+    for(int c = 0; c < 3; c++)
+      light->color[c] = d->intensity[i] * MAX(color[c], 0.0f);
+    light->position[0] = d->position_x[i];
+    light->position[1] = d->position_y[i];
+    light->position[2] = d->position_z[i];
+    light->falloff = d->falloff[i];
+    light->wrap = d->wrap[i];
+  }
+  return count;
+}
+
+// what the lights do to the photo, NULL when that is nothing. the caller owns
+// a reference
+static dt_geometry_shading_t *_get_shading(dt_iop_module_t *self,
+                                           const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_iop_relight3d_data_t *d = piece->data;
+  dt_geometry_light_t lights[RELIGHT3D_LIGHTS];
+  const int count = _get_lights(self, piece, lights);
+  if(count == 0 && d->original == 1.0f && d->exposure == 0.0f) return NULL;
+
+  const dt_imgid_t imgid = piece->pipe->image.id;
+  dt_geometry_map_t *map = _get_map(self, d, imgid);
+  if(!map) return NULL;
+
+  dt_hash_t hash = _map_hash(d, imgid);
+  hash = dt_hash(hash, d->ray, sizeof(d->ray));
+  hash = dt_hash(hash, &d->original, sizeof(d->original));
+  hash = dt_hash(hash, &d->specular, sizeof(d->specular));
+  hash = dt_hash(hash, &d->exposure, sizeof(d->exposure));
+  hash = dt_hash(hash, lights, count * sizeof(lights[0]));
+
+  _cache_t *cache = self->data;
+  dt_pthread_mutex_lock(&cache->lock);
+  if(!cache->shading || cache->shading_hash != hash)
+  {
+    dt_geometry_shading_unref(cache->shading);
+    cache->shading = dt_geometry_shade(map, d->ray, lights, count, d->original,
+                                       d->specular, exp2f(d->exposure));
+    cache->shading_hash = hash;
+  }
+  dt_geometry_shading_t *shading = dt_geometry_shading_ref(cache->shading);
+  dt_pthread_mutex_unlock(&cache->lock);
+  dt_geometry_map_unref(map);
+  return shading;
+}
+
+// where the pixels of roi sit in a map of the pipe input, in its pixels: two
+// floats per point of a grid with cells of *step pixels, *gw points wide.
+// map pixel x lies at x / width, as pixels do all over the pipe
 static float *_input_grid(dt_iop_module_t *self,
                           const dt_dev_pixelpipe_iop_t *piece,
                           const dt_iop_roi_t *roi,
+                          const int map_width,
+                          const int map_height,
                           int *step,
-                          int *gw)
+                          int *gw,
+                          int *gh)
 {
   const float iscale = 1.0f / roi->scale;
   const int grid = CLAMP((10.0f * roi->scale + 2.0f) / 3.0f, 1, 4);
@@ -231,8 +330,8 @@ static float *_input_grid(dt_iop_module_t *self,
     return NULL;
   }
 
-  const float iw = 1.0f / piece->pipe->iwidth;
-  const float ih = 1.0f / piece->pipe->iheight;
+  const float iw = (float)map_width / piece->pipe->iwidth;
+  const float ih = (float)map_height / piece->pipe->iheight;
   DT_OMP_FOR()
   for(size_t k = 0; k < (size_t)w * h; k++)
   {
@@ -241,7 +340,39 @@ static float *_input_grid(dt_iop_module_t *self,
   }
   *step = grid;
   *gw = w;
+  *gh = h;
   return points;
+}
+
+// the four map pixels around pixel (i, j) of the roi and their weights. FALSE
+// when it lies outside of the map
+static inline gboolean _map_pixels(const float *const points,
+                                   const int step,
+                                   const int gw,
+                                   const int i,
+                                   const int j,
+                                   const int mw,
+                                   const int mh,
+                                   size_t index[4],
+                                   dt_aligned_pixel_t weight)
+{
+  const float *const cell = points + 2 * ((size_t)(j / step) * gw + i / step);
+  const float fx = (float)(i % step) / step, fy = (float)(j % step) / step;
+  float at[2];
+  for(int c = 0; c < 2; c++)
+    at[c] = (1.0f - fy) * ((1.0f - fx) * cell[c] + fx * cell[2 + c])
+            + fy * ((1.0f - fx) * cell[2 * gw + c] + fx * cell[2 * gw + 2 + c]);
+  if(!(at[0] > -1.0f && at[1] > -1.0f && at[0] < mw && at[1] < mh)) return FALSE;
+
+  const int x0 = floorf(at[0]), y0 = floorf(at[1]);
+  const float wx = at[0] - x0, wy = at[1] - y0;
+  for(int n = 0; n < 4; n++)
+  {
+    index[n] = (size_t)CLAMP(y0 + (n >> 1), 0, mh - 1) * mw
+               + CLAMP(x0 + (n & 1), 0, mw - 1);
+    weight[n] = ((n & 1) ? wx : 1.0f - wx) * ((n >> 1) ? wy : 1.0f - wy);
+  }
+  return TRUE;
 }
 
 // one pixel of the map as a color, alpha is 1 where there is a surface
@@ -278,42 +409,72 @@ static void _draw_view(dt_iop_module_t *self,
   const dt_iop_relight3d_data_t *d = piece->data;
   dt_iop_image_fill(out, 0.0f, roi->width, roi->height, 4);
 
-  int step = 1, gw = 0;
+  int step = 1, gw = 0, gh = 0;
   dt_geometry_map_t *map = _get_map(self, d, piece->pipe->image.id);
-  float *points = map ? _input_grid(self, piece, roi, &step, &gw) : NULL;
+  float *points = map
+    ? _input_grid(self, piece, roi, map->width, map->height, &step, &gw, &gh)
+    : NULL;
   if(points)
   {
-    const int mw = map->width, mh = map->height;
     DT_OMP_FOR()
     for(int j = 0; j < roi->height; j++)
       for(int i = 0; i < roi->width; i++)
       {
-        const float *const cell = points + 2 * ((size_t)(j / step) * gw + i / step);
-        const float fx = (float)(i % step) / step, fy = (float)(j % step) / step;
-        float uv[2];
-        for(int c = 0; c < 2; c++)
-          uv[c] = (1.0f - fy) * ((1.0f - fx) * cell[c] + fx * cell[2 + c])
-                  + fy * ((1.0f - fx) * cell[2 * gw + c] + fx * cell[2 * gw + 2 + c]);
-
-        // map pixel x lies at x / width, as pixels do all over the pipe
-        const float x = uv[0] * mw, y = uv[1] * mh;
-        if(!(x > -1.0f && y > -1.0f && x < mw && y < mh)) continue;
-        const int x0 = floorf(x), y0 = floorf(y);
+        size_t index[4];
+        dt_aligned_pixel_t weight;
+        if(!_map_pixels(points, step, gw, i, j, map->width, map->height, index, weight))
+          continue;
         float *const pixel = out + 4 * ((size_t)j * roi->width + i);
         for(int n = 0; n < 4; n++)
         {
-          const int nx = x0 + (n & 1), ny = y0 + (n >> 1);
-          const float weight = ((n & 1) ? x - x0 : 1.0f - (x - x0))
-                               * ((n >> 1) ? y - y0 : 1.0f - (y - y0));
           dt_aligned_pixel_t color;
-          _view_color(map, (size_t)CLAMP(ny, 0, mh - 1) * mw + CLAMP(nx, 0, mw - 1),
-                      view, d->log_near, d->log_far, color);
-          for_each_channel(c) pixel[c] += weight * color[c];
+          _view_color(map, index[n], view, d->log_near, d->log_far, color);
+          for_each_channel(c) pixel[c] += weight[n] * color[c];
         }
       }
   }
   dt_free_align(points);
   dt_geometry_map_unref(map);
+}
+
+// the same as relight3d_apply() in data/kernels/relight3d.cl
+static gboolean _apply_shading(dt_iop_module_t *self,
+                               const dt_dev_pixelpipe_iop_t *piece,
+                               const dt_geometry_shading_t *shading,
+                               const float *const restrict in,
+                               float *const restrict out,
+                               const dt_iop_roi_t *const roi)
+{
+  int step = 1, gw = 0, gh = 0;
+  float *points = _input_grid(self, piece, roi, shading->width, shading->height,
+                              &step, &gw, &gh);
+  if(!points) return FALSE;
+
+  DT_OMP_FOR()
+  for(int j = 0; j < roi->height; j++)
+    for(int i = 0; i < roi->width; i++)
+    {
+      const size_t k = 4 * ((size_t)j * roi->width + i);
+      dt_aligned_pixel_t gain = { 1.0f, 1.0f, 1.0f, 1.0f };
+      dt_aligned_pixel_t specular = { 0.0f };
+      size_t index[4];
+      dt_aligned_pixel_t weight;
+      if(_map_pixels(points, step, gw, i, j, shading->width, shading->height,
+                     index, weight))
+        for_each_channel(c)
+        {
+          gain[c] = 0.0f;
+          for(int n = 0; n < 4; n++)
+          {
+            gain[c] += weight[n] * shading->gain[4 * index[n] + c];
+            specular[c] += weight[n] * shading->specular[4 * index[n] + c];
+          }
+        }
+      for_three_channels(c) out[k + c] = in[k + c] * gain[c] + specular[c];
+      out[k + 3] = in[k + 3];
+    }
+  dt_free_align(points);
+  return TRUE;
 }
 
 static _view_t _active_view(dt_iop_module_t *self, const dt_dev_pixelpipe_iop_t *piece)
@@ -338,7 +499,10 @@ void process(dt_iop_module_t *self,
   const _view_t view = _active_view(self, piece);
   if(view == VIEW_NONE)
   {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+    dt_geometry_shading_t *shading = _get_shading(self, piece);
+    if(!shading || !_apply_shading(self, piece, shading, ivoid, ovoid, roi_out))
+      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+    dt_geometry_shading_unref(shading);
     return;
   }
   piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
@@ -356,11 +520,71 @@ int process_cl(dt_iop_module_t *self,
   // the views are drawn by process()
   if(_active_view(self, piece) != VIEW_NONE) return DT_OPENCL_PROCESS_CL;
 
-  const size_t region[2] = { roi_out->width, roi_out->height };
-  return dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out,
-                                      CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+  const int devid = piece->pipe->devid;
+  const int width = roi_out->width;
+  const int height = roi_out->height;
+  dt_geometry_shading_t *shading = _get_shading(self, piece);
+  if(!shading)
+  {
+    const size_t region[2] = { width, height };
+    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out,
+                                        CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+  }
+
+  const dt_iop_relight3d_global_data_t *gd = self->global_data;
+  int step = 1, gw = 0, gh = 0;
+  float *points = _input_grid(self, piece, roi_out, shading->width, shading->height,
+                              &step, &gw, &gh);
+  const size_t map_size = sizeof(float) * 4 * shading->width * shading->height;
+  const size_t grid_size = sizeof(float) * 2 * gw * gh;
+
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_mem grid = points ? dt_opencl_alloc_device_buffer(devid, grid_size) : NULL;
+  cl_mem gain = points ? dt_opencl_alloc_device_buffer(devid, map_size) : NULL;
+  cl_mem specular = points ? dt_opencl_alloc_device_buffer(devid, map_size) : NULL;
+  if(!grid || !gain || !specular) goto cleanup;
+
+  err = dt_opencl_write_buffer_to_device(devid, points, grid, 0, grid_size, CL_TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, shading->gain, gain, 0, map_size, CL_TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+  err = dt_opencl_write_buffer_to_device(devid, shading->specular, specular, 0, map_size,
+                                         CL_TRUE);
+  if(err != CL_SUCCESS) goto cleanup;
+
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_apply, width, height,
+                                         CLARG(dev_in), CLARG(dev_out),
+                                         CLARG(width), CLARG(height),
+                                         CLARG(grid), CLARG(step), CLARG(gw),
+                                         CLARG(gain), CLARG(specular),
+                                         CLARG(shading->width), CLARG(shading->height));
+
+cleanup:
+  dt_opencl_release_mem_object(grid);
+  dt_opencl_release_mem_object(gain);
+  dt_opencl_release_mem_object(specular);
+  dt_free_align(points);
+  dt_geometry_shading_unref(shading);
+  return err;
 }
 #endif
+
+void tiling_callback(dt_iop_module_t *self,
+                     dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in,
+                     const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  // the maps of dt_geometry_shading_t cover the whole photo, and the grid has
+  // up to two floats per pixel
+  const dt_iop_relight3d_data_t *d = piece->data;
+  tiling->overhead += sizeof(float) * 8 * d->entry_width * (d->entry_height / 3);
+  tiling->factor += 0.5f;
+  tiling->factor_cl += 0.5f;
+  // cells of _input_grid() are up to 4 pixels wide: keep them in place
+  tiling->align = 4;
+}
 
 // lets the sidecar sweep see which entry a stored params blob references
 static int _scan_params(const void *params,
@@ -379,6 +603,19 @@ static int _scan_params(const void *params,
 void init_global(dt_iop_module_so_t *self)
 {
   dt_dtdata_register_scanner(self->op, 1u << DT_DTDATA_KIND_DEPTH, _scan_params);
+
+  const int program = 54; // relight3d.cl in programs.conf
+  dt_iop_relight3d_global_data_t *gd = malloc(sizeof(dt_iop_relight3d_global_data_t));
+  self->data = gd;
+  gd->kernel_apply = dt_opencl_create_kernel(program, "relight3d_apply");
+}
+
+void cleanup_global(dt_iop_module_so_t *self)
+{
+  const dt_iop_relight3d_global_data_t *gd = self->data;
+  dt_opencl_free_kernel(gd->kernel_apply);
+  free(self->data);
+  self->data = NULL;
 }
 
 void init(dt_iop_module_t *self)
@@ -387,6 +624,7 @@ void init(dt_iop_module_t *self)
   _cache_t *cache = calloc(1, sizeof(_cache_t));
   dt_pthread_mutex_init(&cache->lock);
   cache->hash = DT_INVALID_HASH;
+  cache->shading_hash = DT_INVALID_HASH;
   self->data = cache;
 }
 
@@ -395,6 +633,7 @@ void cleanup(dt_iop_module_t *self)
   dt_iop_default_cleanup(self);
   _cache_t *cache = self->data;
   dt_geometry_map_unref(cache->map);
+  dt_geometry_shading_unref(cache->shading);
   dt_pthread_mutex_destroy(&cache->lock);
   free(cache);
   self->data = NULL;
@@ -431,6 +670,126 @@ static void _update_info(dt_iop_module_t *self)
                        : g_strdup(_("geometry: not analyzed"));
   gtk_label_set_text(GTK_LABEL(g->info), text);
   g_free(text);
+
+  gtk_widget_set_sensitive(g->place, present);
+}
+
+static void _update_light(dt_iop_module_t *self)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_iop_relight3d_params_t *p = self->params;
+
+  // the button shows an encoded color
+  const dt_aligned_pixel_t linear = { p->red[0], p->green[0], p->blue[0], 0.0f };
+  dt_aligned_pixel_t XYZ, sRGB;
+  dt_Rec709_to_XYZ_D50(linear, XYZ);
+  dt_XYZ_to_sRGB(XYZ, sRGB);
+  const GdkRGBA color = { CLIP(sRGB[0]), CLIP(sRGB[1]), CLIP(sRGB[2]), 1.0 };
+  gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(g->color), &color);
+
+  gtk_widget_set_sensitive(g->controls, p->type[0] != DT_RELIGHT3D_NONE);
+}
+
+static void _show_position(dt_iop_module_t *self)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  const dt_iop_relight3d_params_t *p = self->params;
+  DT_ENTER_GUI_UPDATE();
+  dt_bauhaus_slider_set(g->position[0], p->position_x[0]);
+  dt_bauhaus_slider_set(g->position[1], p->position_y[0]);
+  dt_bauhaus_slider_set(g->position[2], p->position_z[0]);
+  DT_LEAVE_GUI_UPDATE();
+}
+
+// hang the light in front of the surface seen at (u, v) of the pipe input
+static gboolean _place_light(dt_iop_module_t *self, const float u, const float v)
+{
+  dt_iop_relight3d_params_t *p = self->params;
+  dt_geometry_map_t *map = _get_map(self, p, self->dev->image_storage.id);
+  float point[3], normal[3];
+  const gboolean found = map && dt_geometry_map_surface(map, p->ray, u, v, point, normal);
+  dt_geometry_map_unref(map);
+  if(!found) return FALSE;
+
+  p->type[0] = DT_RELIGHT3D_POINT;
+  p->enabled[0] = TRUE;
+  p->anchor_x[0] = u;
+  p->anchor_y[0] = v;
+  p->position_x[0] = point[0] + p->offset[0] * normal[0];
+  p->position_y[0] = point[1] + p->offset[0] * normal[1];
+  p->position_z[0] = point[2] + p->offset[0] * normal[2];
+  return TRUE;
+}
+
+static void _color_set(GtkColorButton *widget, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_relight3d_params_t *p = self->params;
+  GdkRGBA c;
+  gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(widget), &c);
+  const dt_aligned_pixel_t sRGB = { c.red, c.green, c.blue, 0.0f };
+  dt_aligned_pixel_t linear;
+  dt_sRGB_to_linear_sRGB(sRGB, linear);
+  p->red[0] = linear[0];
+  p->green[0] = linear[1];
+  p->blue[0] = linear[2];
+  dt_dev_add_history_item(self->dev, self, TRUE);
+}
+
+static void _place_toggled(GtkToggleButton *button, dt_iop_module_t *self)
+{
+  const gboolean active = gtk_toggle_button_get_active(button);
+  if(active) dt_iop_request_focus(self);
+  dt_control_hinter_message(active ? _("click the image to place the light there") : "");
+}
+
+int button_pressed(dt_iop_module_t *self,
+                   const float pzx,
+                   const float pzy,
+                   const double pressure,
+                   const int which,
+                   const int type,
+                   const uint32_t state,
+                   const float zoom_scale)
+{
+  dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  if(which != GDK_BUTTON_PRIMARY
+     || !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->place)))
+    return 0;
+
+  float width, height, iwidth, iheight;
+  dt_masks_get_image_size(&width, &height, &iwidth, &iheight);
+  float point[2] = { pzx * width, pzy * height };
+  if(iwidth > 0.0f && iheight > 0.0f
+     && dt_dev_distort_backtransform(self->dev, point, 1)
+     && _place_light(self, point[0] / iwidth, point[1] / iheight))
+  {
+    dt_iop_gui_update(self);
+    dt_dev_add_history_item(self->dev, self, TRUE);
+  }
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->place), FALSE);
+  return 1;
+}
+
+void gui_changed(dt_iop_module_t *self, GtkWidget *widget, void *previous)
+{
+  const dt_iop_relight3d_gui_data_t *g = self->gui_data;
+  dt_iop_relight3d_params_t *p = self->params;
+  if(!widget || widget != g->offset) return;
+
+  // move along the normal, so that what the position sliders did stays
+  dt_geometry_map_t *map = _get_map(self, p, self->dev->image_storage.id);
+  float point[3], normal[3];
+  if(map && dt_geometry_map_surface(map, p->ray, p->anchor_x[0], p->anchor_y[0],
+                                    point, normal))
+  {
+    const float by = p->offset[0] - *(const float *)previous;
+    p->position_x[0] += by * normal[0];
+    p->position_y[0] += by * normal[1];
+    p->position_z[0] += by * normal[2];
+    _show_position(self);
+  }
+  dt_geometry_map_unref(map);
 }
 
 #ifdef HAVE_AI
@@ -529,7 +888,9 @@ static void _reset_view(dt_iop_module_t *self)
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
   const dt_iop_relight3d_gui_data_t *g = self->gui_data;
-  if(g && g->view != VIEW_NONE)
+  if(!g) return;
+  if(!in) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->place), FALSE);
+  if(g->view != VIEW_NONE)
     dt_dev_reprocess_center(self->dev, self->iop_order);
 }
 
@@ -546,6 +907,18 @@ void change_image(dt_iop_module_t *self)
 void gui_update(dt_iop_module_t *self)
 {
   _update_info(self);
+  _update_light(self);
+}
+
+static GtkWidget *_light_slider(dt_iop_module_t *self,
+                                const char *param,
+                                const char *label,
+                                const char *tooltip)
+{
+  GtkWidget *slider = dt_bauhaus_slider_from_params(self, param);
+  dt_bauhaus_widget_set_label(slider, NULL, label);
+  gtk_widget_set_tooltip_text(slider, tooltip);
+  return slider;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -575,6 +948,66 @@ void gui_init(dt_iop_module_t *self)
                                VIEW_NONE, _view_changed, self,
                                N_("image"), N_("normals"), N_("depth"), N_("valid pixels"));
   dt_gui_box_add(self->widget, g->view_mode);
+
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "photo")));
+  GtkWidget *slider = dt_bauhaus_slider_from_params(self, "original");
+  dt_bauhaus_slider_set_format(slider, "%");
+  dt_bauhaus_slider_set_factor(slider, 100.0f);
+  gtk_widget_set_tooltip_text(slider, _("how much of the light in the photo to keep"));
+  slider = dt_bauhaus_slider_from_params(self, "specular");
+  dt_bauhaus_slider_set_format(slider, "%");
+  dt_bauhaus_slider_set_factor(slider, 100.0f);
+  gtk_widget_set_tooltip_text(slider, _("strength of the highlights on surfaces"));
+  slider = dt_bauhaus_slider_from_params(self, "exposure");
+  dt_bauhaus_slider_set_format(slider, _(" EV"));
+  gtk_widget_set_tooltip_text(slider,
+                              _("brightness of the lit scene.\n"
+                                "the sky and other pixels without a surface do not change"));
+
+  dt_gui_box_add(self->widget, dt_ui_section_label_new(C_("section", "light")));
+  g->place = gtk_toggle_button_new_with_label(_("place light"));
+  gtk_widget_set_tooltip_text(g->place,
+                              _("then click the image to put the light in front of\n"
+                                "the surface there"));
+  g_signal_connect(G_OBJECT(g->place), "toggled", G_CALLBACK(_place_toggled), self);
+  dt_action_define_iop(self, NULL, N_("place light"), g->place, &dt_action_def_toggle);
+  dt_gui_box_add(self->widget, g->place);
+
+  GtkWidget *const main_box = self->widget;
+  g->controls = self->widget = dt_gui_vbox();
+
+  dt_bauhaus_toggle_from_params(self, "enabled[0]");
+
+  g->color = gtk_color_button_new();
+  gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->color), FALSE);
+  gtk_color_button_set_title(GTK_COLOR_BUTTON(g->color), _("select light color"));
+  g_signal_connect(G_OBJECT(g->color), "color-set", G_CALLBACK(_color_set), self);
+  GtkWidget *label = dt_ui_label_new(_("color"));
+  dt_gui_box_add(self->widget, dt_gui_hbox(dt_gui_expand(label), g->color));
+
+  _light_slider(self, "intensity[0]", N_("intensity"), _("brightness of the light"));
+  _light_slider(self, "falloff[0]", N_("falloff"),
+                _("how fast the light fades with distance, 0 is not at all"));
+  _light_slider(self, "wrap[0]", N_("wrap"),
+                _("lets light reach around surfaces, as from a larger source"));
+  g->offset = _light_slider(self, "offset[0]", N_("distance from surface"),
+                            _("moves the light away from the surface it was placed at.\n"
+                              "1 is the median distance of the scene"));
+  const char *const params[3] = { "position_x[0]", "position_y[0]", "position_z[0]" };
+  const char *const labels[3] = { N_("horizontal position"), N_("vertical position"),
+                                  N_("position in depth") };
+  const char *const tooltips[3] = { _("moves the light left or right"),
+                                    _("moves the light down or up"),
+                                    _("moves the light away or towards the viewer.\n"
+                                      "the camera is at 0") };
+  for(int c = 0; c < 3; c++)
+  {
+    g->position[c] = _light_slider(self, params[c], labels[c], tooltips[c]);
+    dt_bauhaus_slider_set_soft_range(g->position[c], -5.0f, 5.0f);
+  }
+
+  self->widget = main_box;
+  dt_gui_box_add(self->widget, g->controls);
 }
 
 // clang-format off

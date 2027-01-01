@@ -345,6 +345,156 @@ dt_geometry_map_t *dt_geometry_map_decode(const float *const plane,
   return map;
 }
 
+// where the surface at pixel (x, y) is, given its depth
+static inline void _surface_point(const dt_geometry_map_t *map,
+                                  const float ray[6],
+                                  const int x,
+                                  const int y,
+                                  const float z,
+                                  float point[3])
+{
+  const float u = (float)x / map->width, v = (float)y / map->height;
+  point[0] = z * (ray[0] * u + ray[1] * v + ray[2]);
+  point[1] = z * (ray[3] * u + ray[4] * v + ray[5]);
+  point[2] = -z;
+}
+
+gboolean dt_geometry_map_surface(const dt_geometry_map_t *map,
+                                 const float ray[6],
+                                 const float u,
+                                 const float v,
+                                 float point[3],
+                                 float normal[3])
+{
+  if(!isfinite(u) || !isfinite(v)) return FALSE;
+  const float cx = u * map->width, cy = v * map->height;
+  float best = FLT_MAX;
+  int bx = -1, by = -1;
+  for(int y = 0; y < map->height; y++)
+    for(int x = 0; x < map->width; x++)
+    {
+      const float distance = sqf(x - cx) + sqf(y - cy);
+      if(distance < best && map->depth[(size_t)y * map->width + x] > 0.0f)
+      {
+        best = distance;
+        bx = x;
+        by = y;
+      }
+    }
+  if(bx < 0) return FALSE;
+
+  const size_t k = (size_t)by * map->width + bx;
+  _surface_point(map, ray, bx, by, map->depth[k], point);
+  for(int c = 0; c < 3; c++) normal[c] = map->normal[3 * k + c];
+  return TRUE;
+}
+
+typedef struct _shared_shading_t
+{
+  dt_geometry_shading_t shading; // first, as in _shared_map_t
+  gint refs;
+} _shared_shading_t;
+
+dt_geometry_shading_t *dt_geometry_shading_ref(dt_geometry_shading_t *shading)
+{
+  if(shading) g_atomic_int_inc(&((_shared_shading_t *)shading)->refs);
+  return shading;
+}
+
+void dt_geometry_shading_unref(dt_geometry_shading_t *shading)
+{
+  if(!shading || !g_atomic_int_dec_and_test(&((_shared_shading_t *)shading)->refs))
+    return;
+  dt_free_align(shading->gain);
+  dt_free_align(shading->specular);
+  free(shading);
+}
+
+static inline float _dot(const float a[3], const float b[3])
+{
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static inline float _pow32(const float x)
+{
+  const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8;
+  return x16 * x16;
+}
+
+dt_geometry_shading_t *dt_geometry_shade(const dt_geometry_map_t *map,
+                                         const float ray[6],
+                                         const dt_geometry_light_t *lights,
+                                         const int count,
+                                         const float original,
+                                         const float specular,
+                                         const float exposure)
+{
+  _shared_shading_t *s = calloc(1, sizeof(_shared_shading_t));
+  if(!s) return NULL;
+  const size_t npixels = (size_t)map->width * map->height;
+  s->refs = 1;
+  s->shading.width = map->width;
+  s->shading.height = map->height;
+  s->shading.gain = dt_alloc_align_float(4 * npixels);
+  s->shading.specular = dt_alloc_align_float(4 * npixels);
+  if(!s->shading.gain || !s->shading.specular)
+  {
+    dt_geometry_shading_unref(&s->shading);
+    return NULL;
+  }
+
+  DT_OMP_FOR()
+  for(int y = 0; y < map->height; y++)
+    for(int x = 0; x < map->width; x++)
+    {
+      const size_t k = (size_t)y * map->width + x;
+      const float z = map->depth[k];
+      const gboolean surface = z > 0.0f;
+      dt_aligned_pixel_t diffuse = { original, original, original, 0.0f };
+      dt_aligned_pixel_t shine = { 0.0f };
+
+      if(surface)
+      {
+        const float *const n = map->normal + 3 * k;
+        float point[3];
+        _surface_point(map, ray, x, y, z, point);
+        const float to_eye = -1.0f / sqrtf(_dot(point, point));
+
+        for(int i = 0; i < count; i++)
+        {
+          const dt_geometry_light_t *const light = &lights[i];
+          float l[3];
+          for(int c = 0; c < 3; c++) l[c] = light->position[c] - point[c];
+          const float distance = MAX(sqrtf(_dot(l, l)), 1e-4f);
+          for(int c = 0; c < 3; c++) l[c] /= distance;
+
+          const float reach = 1.0f / (1.0f + light->falloff * distance * distance);
+          const float ndl = _dot(n, l);
+          const float lambert = CLIP((ndl + light->wrap) / (1.0f + light->wrap));
+
+          // Blinn: the normal against halfway between the light and the eye
+          float half[3];
+          for(int c = 0; c < 3; c++) half[c] = l[c] + to_eye * point[c];
+          const float ndh = _dot(n, half) / MAX(sqrtf(_dot(half, half)), 1e-6f);
+          const float blinn = ndl > 0.0f ? specular * _pow32(MAX(ndh, 0.0f)) : 0.0f;
+
+          for(int c = 0; c < 3; c++)
+          {
+            diffuse[c] += light->color[c] * reach * lambert;
+            shine[c] += light->color[c] * reach * blinn;
+          }
+        }
+      }
+
+      for_each_channel(c)
+      {
+        s->shading.gain[4 * k + c] = surface ? exposure * diffuse[c] : 1.0f;
+        s->shading.specular[4 * k + c] = surface ? exposure * shine[c] : 0.0f;
+      }
+    }
+  return &s->shading;
+}
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
