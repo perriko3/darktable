@@ -15,6 +15,44 @@ It adds two modules:
 Both work from a depth map of the photo that an AI model estimates once and
 that is stored beside it in a `.dtdata` file.
 
+## Examples
+
+What the AI model finds in a photo: the photo, the direction of its surfaces,
+and its depth.
+
+![photo, normals and depth](.github/fork/geometry.jpg)
+
+### relight
+
+Lights are dots on the image that can be dragged. A spot also has a ring where
+it points.
+
+![light handles on a photo](.github/fork/handles.jpg)
+
+The photo, a warm light behind the red bush, and a white light in a copy with
+corrected perspective.
+
+![one point light](.github/fork/point-light.jpg)
+
+Several lights of all types, the same with corrected perspective, and a single
+orange spot on the bush.
+
+![several lights](.github/fork/lights.jpg)
+
+The same warm light without shadows (left) and with shadows (right).
+
+![without and with shadows](.github/fork/shadows.jpg)
+
+Masks work as in other modules. Here a circle limits the light to the bush.
+
+![relight with a circle mask](.github/fork/masking.jpg)
+
+### depth mask
+
+Exposure changed through a depth mask, strongly to make it easy to see.
+
+![exposure changed in the foreground, the mountains and the sky](.github/fork/depth-mask.jpg)
+
 ## Build
 
 As described in the [README](README.md#building), with AI switched on:
